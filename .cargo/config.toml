@@ -1,0 +1,31 @@
+# NOTE: deliberately no `[build] target`.
+#
+# This workspace mixes a host-testable crate (picocalc-proto, whose golden
+# vectors are the acceptance test for legacy bug-compatibility) with a
+# firmware crate. Setting a workspace-wide target breaks `cargo test`, because
+# cargo would try to build the test harness for thumbv7m-none-eabi.
+#
+# So: `cargo test` runs on the host, and firmware is built with an explicit
+# target via the aliases below.
+
+[alias]
+# Build the firmware.
+fw = "build --release -p picocalc-fw --target thumbv7m-none-eabi"
+# Build for development with SWD retained on PA13/PA14 (Pico stays powered,
+# speakers dead) so probe-rs and breakpoints work.
+fw-dev = "build --release -p picocalc-fw --target thumbv7m-none-eabi --no-default-features --features dev-swd"
+
+[target.thumbv7m-none-eabi]
+# There is no SWD in the production pin configuration -- PA13/PA14 are
+# PICO_EN / PA_EN. Flashing goes through the STM32 ROM serial bootloader:
+#
+#   DIP 1 ON -> connect USB-C -> long-press Power -> flash -> DIP 1 OFF
+#   cargo objcopy --release -p picocalc-fw --target thumbv7m-none-eabi -- -O binary fw.bin
+#   stm32flash -b 57600 -w fw.bin -v -S 0x08000000 /dev/cu.wchusbserial*
+#
+# Back up the factory image first:
+#   stm32flash -r factory-backup.bin -S 0x08000000:65536 /dev/cu.wchusbserial*
+#
+# `probe-rs run --chip STM32F103R8` only works on a `dev-swd` build with
+# fine-pitch wires on U102 pin 4 (SWDIO) and a U502/U503 EN pad (SWCLK).
+runner = "arm-none-eabi-size -Ax"

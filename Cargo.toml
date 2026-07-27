@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = ["crates/picocalc-proto", "crates/picocalc-fw"]
+
+# `picocalc-fw` only builds for thumbv7m-none-eabi, so it must not be in the
+# default set: a bare `cargo test` would try to compile cortex-m for the host
+# and fail. Bare cargo commands therefore act on the host-testable protocol
+# crate; build firmware with `cargo fw` (see .cargo/config.toml).
+default-members = ["crates/picocalc-proto"]
+
+[workspace.package]
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/casaroli/picocalc-kbd"
+
+# Applied to the firmware crate once it exists.  Kept here so the size-gate
+# settings live in one place and cannot drift between crates.
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+overflow-checks = false
+incremental = false
+debug = 2 # DWARF never reaches flash; keeps addr2line usable

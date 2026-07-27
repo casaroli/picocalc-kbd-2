@@ -1,0 +1,43 @@
+[package]
+name = "picocalc-fw"
+version = "0.1.0"
+description = "PicoCalc keyboard co-processor firmware (STM32F103R8T6)"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+picocalc-proto = { path = "../picocalc-proto" }
+
+embassy-stm32 = { version = "0.6.0", features = [
+  "stm32f103r8",
+  "memory-x",
+  "time-driver-tim2",
+  "exti",
+  "unstable-pac",
+  "rt",
+] }
+embassy-executor = { version = "0.10.0", features = [
+  "platform-cortex-m",
+  "executor-thread",
+] }
+embassy-sync = "0.8.0"
+embassy-time = { version = "0.5.1", features = ["tick-hz-32_768"] }
+embassy-futures = "0.1.2"
+
+cortex-m = { version = "0.7.6", features = [
+  "inline-asm",
+  "critical-section-single-core",
+] }
+cortex-m-rt = "0.7.0"
+
+[features]
+# Production: PA13/PA14 are PICO_EN / PA_EN, SWD is given up, no logging.
+default = ["prod"]
+prod = []
+# Development: PA13/PA14 stay as SWDIO/SWCLK so probe-rs works.
+# SWDIO's internal pull-up holds PICO_EN high (the Pico stays powered);
+# SWCLK's pull-down holds PA_EN low (speakers dead). Cheap trade.
+dev-swd = []
+
+# Inherits [profile.release] from the workspace root.

@@ -1,0 +1,15 @@
+[package]
+name = "picocalc-proto"
+version = "0.1.0"
+description = "Wire protocol for the ClockworkPi PicoCalc keyboard co-processor"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# Deliberately dependency-free.  This crate is compiled both into the
+# firmware (thumbv7m-none-eabi) and into host unit tests, so it must not
+# pull in a HAL, an allocator, or anything with a target assumption.
+[dependencies]
+
+[lints.rust]
+missing_docs = "warn"
