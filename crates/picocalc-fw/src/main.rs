@@ -142,19 +142,38 @@ async fn main(spawner: Spawner) {
      * perfectly well.  Do not do that: drive it high and leave it there.
      */
 
-    #[cfg(not(feature = "dev-swd"))]
-    let _pico_en = Output::new(p.PA13, Level::High, Speed::Low);
-
-    /* PA_EN enables the speaker amplifiers.  Held low until the headphone
-     * detect and PMU work lands, so nothing pops on boot.
+    /* The pins below are leaked deliberately.
+     *
+     * `main` returns as soon as it has spawned the tasks, and embassy's
+     * `Drop for Flex` calls `set_as_disconnected()` -- no drive, no pull. For
+     * PICO_EN that means the U102 load switch gates off and **the Pico loses
+     * power a few microseconds after boot**. It hid for a whole milestone
+     * because the Pico usually has its own USB propping it up; with that
+     * unplugged it presents as a Pico that will not answer SWD, while the
+     * STM32 sits there answering its console perfectly.
+     *
+     * Forgetting them is the whole fix: the pin configuration stays exactly as
+     * set, for the life of the program, which is what "this pin is an output
+     * that must never change" actually means here.
      */
 
     #[cfg(not(feature = "dev-swd"))]
-    let _pa_en = Output::new(p.PA14, Level::Low, Speed::Low);
+    {
+        let pico_en = Output::new(p.PA13, Level::High, Speed::Low);
+        core::mem::forget(pico_en);
+
+        /* PA_EN enables the speaker amplifiers.  Held low until the headphone
+         * detect and PMU work lands, so nothing pops on boot.
+         */
+
+        let pa_en = Output::new(p.PA14, Level::Low, Speed::Low);
+        core::mem::forget(pa_en);
+    }
 
     /* Indicator LED, active low. */
 
-    let _led = Output::new(p.PC13, Level::Low, Speed::Low);
+    let led = Output::new(p.PC13, Level::Low, Speed::Low);
+    core::mem::forget(led);
 
     // --- I2C1: the link to the Pico ------------------------------------
     //
