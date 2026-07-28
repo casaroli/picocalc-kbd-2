@@ -147,9 +147,33 @@ impl Keyboard {
         self.numlock
     }
 
+    /// Force the lock state.
+    ///
+    /// Exists for the new protocol's [`crate::v2::Reg::ModLock`] write, which
+    /// lets a host restore the locks it had before a reboot. The chord that
+    /// toggles them on the keyboard is unaffected.
+    pub fn set_locks(&mut self, caps: bool, num: bool) {
+        self.capslock = caps;
+        self.numlock = num;
+    }
+
     /// True if any modifier is currently held.
     pub fn any_mod_held(&self) -> bool {
         self.mods.iter().any(|m| *m)
+    }
+
+    /// The held modifiers as the bitmap [`crate::v2::mods`] describes.
+    ///
+    /// Bit `n` is the modifier whose [`Mod`] discriminant is `n`, so bit 0 is
+    /// always clear.
+    pub fn mod_bits(&self) -> u8 {
+        let mut v = 0u8;
+        for (i, held) in self.mods.iter().enumerate() {
+            if *held {
+                v |= 1 << i;
+            }
+        }
+        v
     }
 
     fn has(&self, m: u8) -> bool {

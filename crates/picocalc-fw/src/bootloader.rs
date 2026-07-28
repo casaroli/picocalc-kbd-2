@@ -120,6 +120,96 @@ unsafe fn jump() -> ! {
     cortex_m::asm::bootstrap(sp as *const u32, entry as *const u32)
 }
 
+/// Undo whatever the ROM bootloader left configured.
+///
+/// # Why this exists
+///
+/// With `BOOT0` tied high the ROM bootloader runs on **every** reset, so the
+/// only way to start the application is the bootloader's own Go command
+/// (`stm32flash -g`). That jumps straight to the reset vector with the
+/// bootloader's clocks, peripherals and interrupts still live -- a state
+/// `embassy_stm32::init()` does not expect and previously faulted on, leaving
+/// a board that looked bricked.
+///
+/// The fix is to put the machine back the way a real reset would have left it
+/// before Embassy looks at it. Called unconditionally: after a genuine reset
+/// every write below is a no-op onto a register already holding its reset
+/// value, so there is no need to detect how we got here -- and no way to get
+/// that detection wrong.
+///
+/// # Safety
+///
+/// Only call at the very top of `main`, before `embassy_stm32::init`. Every
+/// peripheral is reset, so nothing may be configured or in flight.
+pub unsafe fn deinit_rom_state() {
+    use embassy_stm32::pac;
+    use embassy_stm32::pac::rcc::vals::Sw;
+
+    cortex_m::interrupt::disable();
+
+    let rcc = pac::RCC;
+
+    /* HSI first, and selected, so the PLL and HSE can be stopped from under
+     * whatever the bootloader was running on.
+     */
+
+    rcc.cr().modify(|w| w.set_hsion(true));
+    while !rcc.cr().read().hsirdy() {}
+
+    rcc.cfgr().write(|w| w.set_sw(Sw::HSI));
+    while rcc.cfgr().read().sws() != Sw::HSI {}
+
+    rcc.cr().modify(|w| {
+        w.set_pllon(false);
+        w.set_csson(false);
+        w.set_hseon(false);
+    });
+    rcc.cr().modify(|w| w.set_hsebyp(false));
+
+    /* No clock interrupts pending, and none enabled. */
+
+    rcc.cir().write_value(pac::rcc::regs::Cir(0));
+
+    /* Pulse every peripheral through reset. The bootloader leaves at least
+     * USART1 configured; resetting the lot is both cheaper and more reliable
+     * than enumerating what any given ROM revision happens to touch.
+     */
+
+    rcc.apb1rstr().write_value(pac::rcc::regs::Apb1rstr(!0));
+    rcc.apb1rstr().write_value(pac::rcc::regs::Apb1rstr(0));
+    rcc.apb2rstr().write_value(pac::rcc::regs::Apb2rstr(!0));
+    rcc.apb2rstr().write_value(pac::rcc::regs::Apb2rstr(0));
+
+    rcc.apb1enr().write_value(pac::rcc::regs::Apb1enr(0));
+    rcc.apb2enr().write_value(pac::rcc::regs::Apb2enr(0));
+
+    /* AHBENR's reset value is not zero: FLITF and SRAM are on, and turning
+     * off the flash interface we are executing from would be terminal.
+     */
+
+    rcc.ahbenr().write_value(pac::rcc::regs::Ahbenr(0x14));
+
+    let p = cortex_m::Peripherals::steal();
+
+    p.SYST.csr.write(0);
+    p.SYST.rvr.write(0);
+    p.SYST.cvr.write(0);
+
+    for i in 0..8 {
+        p.NVIC.icer[i].write(0xffff_ffff);
+        p.NVIC.icpr[i].write(0xffff_ffff);
+    }
+
+    /* Entered by a jump rather than a reset, so VTOR still points wherever the
+     * bootloader left it. Everything from here -- Embassy's interrupts, the
+     * I2C1 handlers -- depends on it pointing at our own table.
+     */
+
+    p.SCB.vtor.write(0x0800_0000);
+
+    cortex_m::interrupt::enable();
+}
+
 /// Matches [`TRIGGER`] in a byte stream, one byte at a time.
 pub struct TriggerMatcher {
     at: usize,

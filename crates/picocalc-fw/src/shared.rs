@@ -1,87 +1,270 @@
-//! State shared between the scan task and the I2C slave task.
+//! State shared between the scan task and the I2C1 interrupt.
 //!
-//! Both live on the same thread-mode executor, so a blocking critical-section
-//! mutex around a `RefCell` is sufficient and cheap. When the hand-rolled I2C
-//! ISR replaces the Embassy slave driver this has to become atomics and
-//! flip-buffers, because the ISR must never take a lock.
+//! The A2 design put everything behind one critical-section mutex and held it
+//! across a whole scan pass. That was fine while Embassy's slave driver served
+//! I2C from a task, and is not fine now: the ISR is the hot path, and a lock
+//! held for the length of a scan is a lock the ISR waits behind while the
+//! master is already clocking SCL.
+//!
+//! So the state is split three ways by who writes it:
+//!
+//! * **Atomics** for the register-shaped values both sides touch
+//!   ([`FLAGS`], [`IRQ_MASK`], [`CONFIG`], [`SCAN_CFG`], [`SEQ`]). Read-
+//!   modify-write from either side is a single atomic op.
+//! * **[`RING`]**, lock-free, written only by the scan task and read only by
+//!   the ISR.
+//! * **[`PUBLISHED`]**, the small block of derived state the ISR needs but
+//!   cannot compute. The scan task builds it on its own stack and copies it in
+//!   under a critical section that spans a 17-byte struct copy and nothing
+//!   else -- microseconds, not a scan pass.
+//!
+//! Anything the ISR wants *done* rather than recorded goes the other way
+//! through the request cells below, because the scan task owns the timers.
 
 use core::cell::RefCell;
+use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU8, Ordering};
 
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::blocking_mutex::Mutex;
 
-use picocalc_proto::legacy::{self, Reply};
-use picocalc_proto::Keyboard;
+use picocalc_proto::{legacy, v2};
 
-use crate::fifo::Fifo;
+use crate::ring::Ring;
 
-/// Everything both tasks touch.
-pub struct Shared {
-    /// Key event FIFO.
-    pub fifo: Fifo,
-    /// The key state machine.
-    pub keyboard: Keyboard,
-    /// Raw column bitmaps for the legacy `0x0C` register.
-    pub matrix: [u8; 9],
-    /// Joystick bits for the legacy `0x0D` register.
-    pub js_bits: u8,
-    /// LCD backlight, already quantised.
-    pub lcd_backlight: u8,
-    /// Keyboard backlight, already quantised.
-    pub kbd_backlight: u8,
-    /// Battery percentage with the charging flag in bit 7.
-    pub battery: u8,
-    /// The reply latched during the write phase of an I2C transaction.
-    ///
-    /// The legacy protocol assembles its response when the register is
-    /// selected, not when the master reads, so a bare read returns whatever
-    /// the previous selection left here.  Several third-party drivers depend
-    /// on that, so it is reproduced rather than tidied away.
-    pub latched: Reply,
-    /// Pending backlight changes requested over I2C, applied by the scan task
-    /// which owns the timers.
-    pub lcd_bl_dirty: bool,
-    /// As above, for the keyboard backlight.
-    pub kbd_bl_dirty: bool,
+/// The key event ring. Scan task pushes, ISR pops.
+pub static RING: Ring = Ring::new();
+
+/// Pending interrupt flags, [`v2::Reg::IrqFlags`].
+///
+/// Sticky and write-1-to-clear, except [`v2::irq::KEY_AVAILABLE`], which is
+/// derived from the ring depth and never stored here.
+pub static FLAGS: AtomicU16 = AtomicU16::new(0);
+
+/// Which flags drive the PC10 attention line, [`v2::Reg::IrqMask`].
+///
+/// Boots with the key bits set so a host that never configures anything still
+/// gets told about keystrokes.
+pub static IRQ_MASK: AtomicU16 =
+    AtomicU16::new(v2::irq::KEY_AVAILABLE | v2::irq::FIFO_OVERFLOW);
+
+/// Behaviour flags, [`v2::Reg::Config`].
+pub static CONFIG: AtomicU16 = AtomicU16::new(DEFAULT_CONFIG);
+
+/// Boot value of [`CONFIG`].
+///
+/// Mirrors the legacy state machine's defaults so the two protocols describe
+/// one keyboard rather than two.
+const DEFAULT_CONFIG: u16 = v2::cfg::USE_MODS | v2::cfg::REPORT_MODS;
+
+/// `debounce_ms, period_ms, hold_ms, repeat_ms`, packed little-endian.
+pub static SCAN_CFG: AtomicU32 = AtomicU32::new(0);
+
+/// Hot-block sequence number, incremented once per hot read.
+pub static SEQ: AtomicU8 = AtomicU8::new(0);
+
+/// Capability bitmap, [`v2::Reg::Caps`]. Written once at boot.
+pub static CAPS: AtomicU32 = AtomicU32::new(0);
+
+/// What this firmware can actually do.
+///
+/// Kept honest deliberately: the whole point of the probe is that a host can
+/// trust it. Bits for things that are not built yet stay clear, and the
+/// registers behind them refuse to answer -- see [`v2::read`].
+pub const fn caps_bits() -> u32 {
+    let base = v2::caps::LEGACY_1F_PRESENT
+        | v2::caps::BURST_EVENTS
+        | v2::caps::IRQ_LINE
+        | v2::caps::RAW_MATRIX
+        | v2::caps::BL_LINEAR;
+
+    /* PA13 is left as SWDIO in a dev-swd build, so PICO_EN is not ours to
+     * drive and saying otherwise would be a lie a host could act on.
+     */
+
+    #[cfg(not(feature = "dev-swd"))]
+    {
+        base | v2::caps::PICO_EN_CONTROLLABLE
+    }
+    #[cfg(feature = "dev-swd")]
+    {
+        base
+    }
 }
 
-impl Shared {
+// ---------------------------------------------------------------------------
+// Published state
+// ---------------------------------------------------------------------------
+
+/// Derived state the ISR needs and cannot compute for itself.
+#[derive(Clone, Copy)]
+pub struct Published {
+    /// Raw column bitmaps, legacy `0x0C`.
+    pub matrix: [u8; 9],
+    /// Joystick bits, legacy `0x0D`.
+    pub js_bits: u8,
+    /// Held modifiers, see [`v2::mods`].
+    pub mod_bits: u8,
+    /// Caps lock active.
+    pub capslock: bool,
+    /// Num lock active.
+    pub numlock: bool,
+    /// LCD backlight, linear.
+    pub bl_lcd: u8,
+    /// Keyboard backlight, linear.
+    pub bl_key: u8,
+    /// Indicator LED mode.
+    pub led: u8,
+    /// Battery percentage with the charging flag in bit 7. Zero until the PMU
+    /// lands.
+    pub battery: u8,
+}
+
+impl Published {
     const fn new() -> Self {
         Self {
-            fifo: Fifo::new(),
-            keyboard: Keyboard::new(),
-            matrix: [0xff; 9],
-            js_bits: 0xff,
-            lcd_backlight: legacy::LCD_BACKLIGHT_STEP as u8 * 2,
-            kbd_backlight: 0,
+            matrix: [0xFF; 9],
+            js_bits: 0xFF,
+            mod_bits: 0,
+            capslock: false,
+            numlock: false,
+            bl_lcd: legacy::LCD_BACKLIGHT_STEP as u8 * 2,
+            bl_key: 0,
+            led: 0,
             battery: 0,
-            latched: Reply::ZEROS,
-            lcd_bl_dirty: false,
-            kbd_bl_dirty: false,
-        }
-    }
-
-    /// A snapshot for the legacy reply builder.
-    pub fn snapshot(&self) -> legacy::Snapshot {
-        legacy::Snapshot {
-            fifo_count: self.fifo.len() as u8,
-            capslock: self.keyboard.capslock(),
-            numlock: self.keyboard.numlock(),
-            lcd_backlight: self.lcd_backlight,
-            kbd_backlight: self.kbd_backlight,
-            battery: self.battery,
-            matrix: self.matrix,
-            js_bits: self.js_bits,
-            popped: None,
         }
     }
 }
 
-/// The shared state.
-pub static SHARED: Mutex<CriticalSectionRawMutex, RefCell<Shared>> =
-    Mutex::new(RefCell::new(Shared::new()));
+/// The published block. Written by the scan task, read by the ISR.
+pub static PUBLISHED: Mutex<CriticalSectionRawMutex, RefCell<Published>> =
+    Mutex::new(RefCell::new(Published::new()));
 
-/// Run a closure with mutable access to the shared state.
-pub fn with<R>(f: impl FnOnce(&mut Shared) -> R) -> R {
-    SHARED.lock(|s| f(&mut s.borrow_mut()))
+/// Replace the published block. Scan task only.
+pub fn publish(p: Published) {
+    PUBLISHED.lock(|c| *c.borrow_mut() = p);
+}
+
+/// Take a copy of the published block.
+pub fn published() -> Published {
+    PUBLISHED.lock(|c| *c.borrow())
+}
+
+// ---------------------------------------------------------------------------
+// Requests: ISR -> scan task
+// ---------------------------------------------------------------------------
+
+/// Sentinel for "nothing requested" in the cells below.
+///
+/// The payloads are all bytes, so any value with a high bit set is
+/// unambiguous and the whole request is one atomic word -- no flag to get out
+/// of step with the value.
+pub const NO_REQUEST: u16 = 0xFFFF;
+
+/// Requested LCD backlight.
+pub static REQ_BL_LCD: AtomicU16 = AtomicU16::new(NO_REQUEST);
+/// Requested keyboard backlight.
+pub static REQ_BL_KEY: AtomicU16 = AtomicU16::new(NO_REQUEST);
+/// Requested indicator LED mode.
+pub static REQ_LED: AtomicU16 = AtomicU16::new(NO_REQUEST);
+/// Requested lock state, see [`v2::locks`].
+pub static REQ_LOCKS: AtomicU16 = AtomicU16::new(NO_REQUEST);
+
+/// Record a request. ISR side.
+pub fn request(cell: &AtomicU16, value: u8) {
+    cell.store(value as u16, Ordering::Relaxed);
+}
+
+/// Take a request, leaving the cell empty. Scan task side.
+pub fn take_request(cell: &AtomicU16) -> Option<u8> {
+    match cell.swap(NO_REQUEST, Ordering::Relaxed) {
+        NO_REQUEST => None,
+        v => Some(v as u8),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Interrupt flags
+// ---------------------------------------------------------------------------
+
+/// Set interrupt flags. Safe from either side.
+pub fn set_flags(bits: u16) {
+    FLAGS.fetch_or(bits, Ordering::Relaxed);
+}
+
+/// Clear interrupt flags. Safe from either side.
+pub fn clear_flags(bits: u16) {
+    FLAGS.fetch_and(!bits, Ordering::Relaxed);
+}
+
+/// The flags as a host sees them.
+///
+/// [`v2::irq::KEY_AVAILABLE`] is a level bit derived from the ring rather than
+/// a stored one, so it can never be left set over an empty FIFO -- which is
+/// exactly the failure the legacy protocol's interrupt register has.
+pub fn flags() -> u16 {
+    let mut f = FLAGS.load(Ordering::Relaxed);
+
+    if RING.len() > 0 {
+        f |= v2::irq::KEY_AVAILABLE;
+    }
+    if RING.overflowed() {
+        f |= v2::irq::FIFO_OVERFLOW;
+    }
+
+    f
+}
+
+/// True when the attention line should be asserted.
+pub fn attention() -> bool {
+    flags() & IRQ_MASK.load(Ordering::Relaxed) != 0
+}
+
+// ---------------------------------------------------------------------------
+// Snapshots
+// ---------------------------------------------------------------------------
+
+/// Build the v2 snapshot the register dispatch reads from.
+pub fn v2_snapshot() -> v2::Snapshot {
+    let p = published();
+    let scan_cfg = SCAN_CFG.load(Ordering::Relaxed).to_le_bytes();
+
+    v2::Snapshot {
+        fifo_count: RING.len() as u8,
+        overflowed: RING.overflowed(),
+        seq: SEQ.load(Ordering::Relaxed),
+        irq_flags: flags(),
+        irq_mask: IRQ_MASK.load(Ordering::Relaxed),
+        config: CONFIG.load(Ordering::Relaxed),
+        scan_cfg,
+        caps: CAPS.load(Ordering::Relaxed),
+        capslock: p.capslock,
+        numlock: p.numlock,
+        mod_bits: p.mod_bits,
+        charging: p.battery & legacy::BAT_CHARGING != 0,
+        vbus: false,
+        low_batt: false,
+        hp_present: false,
+        matrix: p.matrix,
+        js_bits: p.js_bits,
+        bl_lcd: p.bl_lcd,
+        bl_key: p.bl_key,
+        led: p.led,
+    }
+}
+
+/// Build the legacy snapshot, minus the popped event, which the ISR fills in.
+pub fn legacy_snapshot() -> legacy::Snapshot {
+    let p = published();
+
+    legacy::Snapshot {
+        fifo_count: RING.len() as u8,
+        capslock: p.capslock,
+        numlock: p.numlock,
+        lcd_backlight: p.bl_lcd,
+        kbd_backlight: p.bl_key,
+        battery: p.battery,
+        matrix: p.matrix,
+        js_bits: p.js_bits,
+        popped: None,
+    }
 }

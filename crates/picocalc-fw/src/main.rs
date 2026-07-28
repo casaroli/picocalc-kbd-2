@@ -15,8 +15,9 @@
 #![no_main]
 
 mod bootloader;
-mod fifo;
-mod i2c_legacy;
+mod i2c1;
+mod irq_line;
+mod ring;
 mod scan;
 mod shared;
 
@@ -31,20 +32,21 @@ use embassy_stm32::i2c::{
 use embassy_stm32::time::Hertz;
 use embassy_stm32::timer::simple_pwm::{PwmPin, SimplePwm};
 use embassy_stm32::usart::{Config as UartConfig, Uart};
-use embassy_stm32::{bind_interrupts, dma, exti, i2c, peripherals, usart};
+use embassy_stm32::{bind_interrupts, dma, exti, peripherals, usart};
 
 use picocalc_proto::legacy;
 use picocalc_proto::v2;
 
 use scan::Scanner;
 
+/* I2C1_EV and I2C1_ER are deliberately absent: `i2c1` defines them itself.
+ * Binding them here would install Embassy's handlers and collide at link time
+ * with the hand-rolled ones.
+ */
+
 bind_interrupts!(struct Irqs {
-    I2C1_EV => i2c::EventInterruptHandler<peripherals::I2C1>;
-    I2C1_ER => i2c::ErrorInterruptHandler<peripherals::I2C1>;
     DMA1_CHANNEL4 => dma::InterruptHandler<peripherals::DMA1_CH4>;
     DMA1_CHANNEL5 => dma::InterruptHandler<peripherals::DMA1_CH5>;
-    DMA1_CHANNEL6 => dma::InterruptHandler<peripherals::DMA1_CH6>;
-    DMA1_CHANNEL7 => dma::InterruptHandler<peripherals::DMA1_CH7>;
     EXTI9_5 => exti::InterruptHandler<embassy_stm32::interrupt::typelevel::EXTI9_5>;
     USART1 => usart::InterruptHandler<peripherals::USART1>;
 });
@@ -70,6 +72,14 @@ async fn main(spawner: Spawner) {
      */
 
     unsafe { bootloader::check() };
+
+    /* Then undo whatever the ROM bootloader left behind.  With BOOT0 tied
+     * high the bootloader runs on every reset and the application can only be
+     * started with its Go command, which jumps here with the bootloader's
+     * clocks and peripherals still live.  A no-op after a real reset.
+     */
+
+    unsafe { bootloader::deinit_rom_state() };
 
     let mut cfg = embassy_stm32::Config::default();
     {
@@ -152,14 +162,21 @@ async fn main(spawner: Spawner) {
     // AfioRemapBool<true>.  Both own-address registers are populated: OA1
     // serves the legacy protocol and OA2 the new one, so a host can detect
     // which firmware it is talking to by probing 0x1E.
+    //
+    // Embassy's driver is used only to configure the peripheral -- pins,
+    // remap, clock, CR2.FREQ, OAR1/OAR2 -- and is then leaked, because the
+    // hand-rolled ISR in `i2c1` owns it from that point on.  It is built
+    // blocking so that no interrupt binding is required; the ones that matter
+    // are installed by `i2c1::init()`.
+    //
+    // Leaking rather than storing it is deliberate: dropping the driver would
+    // run the RCC guard and switch the peripheral's clock off underneath the
+    // ISR, and there is nothing to be gained from being able to.
 
-    let i2c1 = I2c::new::<_, _, _, AfioRemapBool<true>>(
+    let i2c1 = I2c::new_blocking::<_, AfioRemapBool<true>>(
         p.I2C1,
         p.PB8,
         p.PB9,
-        p.DMA1_CH6,
-        p.DMA1_CH7,
-        Irqs,
         I2cConfig::default(),
     );
 
@@ -173,6 +190,13 @@ async fn main(spawner: Spawner) {
         },
         general_call: false,
     });
+
+    core::mem::forget(slave);
+
+    shared::CAPS.store(shared::caps_bits(), core::sync::atomic::Ordering::Relaxed);
+
+    irq_line::init();
+    i2c1::init();
 
     // --- I2C2: the AXP2101 PMU -----------------------------------------
     //
@@ -282,7 +306,7 @@ async fn main(spawner: Spawner) {
         spawner.spawn(t);
     }
 
-    if let Ok(t) = i2c_legacy::i2c_task(slave) {
+    if let Ok(t) = i2c1_watchdog_task() {
         spawner.spawn(t);
     }
 
@@ -290,6 +314,50 @@ async fn main(spawner: Spawner) {
         if let Ok(t) = console_task(uart) {
             spawner.spawn(t);
         }
+    }
+}
+
+/// Watch for a wedged I2C bus and unwedge it.
+///
+/// A master that dies mid-byte leaves SDA held low by whichever device was
+/// driving the current bit, and nothing on the bus can recover from that on
+/// its own -- the holder is waiting for SCL edges that will never come. The
+/// symptom on our side is BUSY stuck set.
+///
+/// BUSY alone is not enough to act on: a 20-byte hot block at 10kHz holds the
+/// bus for around 18ms quite legitimately. So the test is BUSY *and* no byte
+/// having moved across several polls, which at any supported bus speed is
+/// orders of magnitude longer than a byte takes.
+#[embassy_executor::task]
+async fn i2c1_watchdog_task() -> ! {
+    /* 3 x 5ms of no movement, plus the recovery itself, comfortably inside
+     * the 50ms the gate asks for.
+     */
+
+    const POLL_MS: u64 = 5;
+    const STRIKES: u8 = 3;
+
+    let mut last = 0u32;
+    let mut strikes = 0u8;
+
+    loop {
+        embassy_time::Timer::after(embassy_time::Duration::from_millis(POLL_MS)).await;
+
+        let now = i2c1::PROGRESS.load(core::sync::atomic::Ordering::Relaxed);
+
+        if i2c1::bus_busy() && now == last {
+            strikes += 1;
+
+            if strikes >= STRIKES {
+                i2c1::recover();
+                strikes = 0;
+            }
+        }
+        else {
+            strikes = 0;
+        }
+
+        last = now;
     }
 }
 

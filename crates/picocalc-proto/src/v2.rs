@@ -87,6 +87,53 @@ pub enum Reg {
     Unlock = 0x7F,
 }
 
+impl Reg {
+    /// Decode a register id, ignoring [`WRITE_MASK`].
+    ///
+    /// Unknown ids return `None`. Unlike the legacy protocol an unknown
+    /// register is not silently answered with zeros -- see [`read`], which
+    /// distinguishes "not a register" from "a register that reads as zero", so
+    /// a host probing for capabilities gets an honest answer.
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v & !WRITE_MASK {
+            0x00 => Some(Self::WhoAmI),
+            0x01 => Some(Self::FwVersion),
+            0x02 => Some(Self::Caps),
+            0x03 => Some(Self::Status),
+            0x04 => Some(Self::IrqFlags),
+            0x05 => Some(Self::IrqMask),
+            0x06 => Some(Self::Config),
+            0x07 => Some(Self::ScanCfg),
+            0x08 => Some(Self::KeyEvents),
+            0x09 => Some(Self::KeyState),
+            0x0A => Some(Self::ModLock),
+            0x0B => Some(Self::FifoCtl),
+            0x10 => Some(Self::BlLcd),
+            0x11 => Some(Self::BlKey),
+            0x12 => Some(Self::Led),
+            0x13 => Some(Self::Audio),
+            0x20 => Some(Self::PmuSummary),
+            0x21 => Some(Self::PmuCtl),
+            0x22 => Some(Self::PmuXfer),
+            0x23 => Some(Self::PmuXferResult),
+            0x30 => Some(Self::PowerCtl),
+            0x31 => Some(Self::PowerState),
+            0x32 => Some(Self::Scratch),
+            0x33 => Some(Self::Rtc),
+            0x40 => Some(Self::PanicInfo),
+            0x41 => Some(Self::LogRead),
+            0x7E => Some(Self::ProtoCtl),
+            0x7F => Some(Self::Unlock),
+            _ => None,
+        }
+    }
+}
+
+/// True if a register byte has the write bit set.
+pub const fn is_write(reg_byte: u8) -> bool {
+    reg_byte & WRITE_MASK != 0
+}
+
 /// Capability bits, [`Reg::Caps`], u32 LE.
 pub mod caps {
     /// The legacy `0x1F` address is also being served.
@@ -287,5 +334,401 @@ impl HotBlock {
     pub fn valid(&self) -> &[KeyEvent] {
         let n = (self.count as usize).min(BURST_MAX);
         &self.events[..n]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Register dispatch
+// ---------------------------------------------------------------------------
+
+/// Value of [`Reg::FwVersion`]: `major, minor, patch` then three reserved
+/// bytes.
+///
+/// Independent of the legacy [`crate::legacy::BIOS_VERSION`], which is frozen
+/// at `0x16` forever because clients gate on it.
+pub const FW_VERSION: [u8; 6] = [0, 3, 0, 0, 0, 0];
+
+/// Longest reply any register produces, and therefore the size of the buffer
+/// the firmware clocks out of.
+///
+/// The hot block is the longest thing implemented. [`Reg::Scratch`] is 64
+/// bytes and will raise this when it lands; it is not implemented yet.
+pub const MAX_REPLY: usize = HOT_BLOCK_LEN;
+
+/// Byte clocked out when a master reads past the end of a reply.
+///
+/// Zero rather than `0xFF` so that an over-read of the hot block yields more
+/// `(Idle, 0)` empty-event pairs rather than a run of plausible-looking
+/// keycodes.
+pub const PAD: u8 = 0x00;
+
+/// Modifier bitmap, byte 10 of [`Reg::KeyState`] and byte 0 of
+/// [`Reg::ModLock`].
+///
+/// Bit positions follow [`crate::keymap::Mod`]'s discriminants, so bit 0 is
+/// unused.
+pub mod mods {
+    /// Symbol modifier. Declared by the firmware; no physical key maps to it.
+    pub const SYM: u8 = 1 << 1;
+    /// Alt.
+    pub const ALT: u8 = 1 << 2;
+    /// Left shift.
+    pub const SHIFT_L: u8 = 1 << 3;
+    /// Right shift.
+    pub const SHIFT_R: u8 = 1 << 4;
+    /// Ctrl.
+    pub const CTRL: u8 = 1 << 5;
+}
+
+/// Lock bitmap, byte 11 of [`Reg::KeyState`] and byte 1 of [`Reg::ModLock`].
+pub mod locks {
+    /// Caps lock active.
+    pub const CAPS: u8 = 1 << 0;
+    /// Num lock active.
+    pub const NUM: u8 = 1 << 1;
+}
+
+/// [`Reg::FifoCtl`] write opcodes.
+pub mod fifo_ctl {
+    /// Discard every queued event.
+    pub const FLUSH: u8 = 0x01;
+    /// Clear the overflow flag without discarding anything.
+    pub const CLEAR_OVERFLOW: u8 = 0x02;
+}
+
+/// [`Reg::ProtoCtl`] write opcodes.
+pub mod proto_ctl {
+    /// Stop answering on the legacy `0x1F` address.
+    pub const DISABLE_LEGACY: u8 = 0x01;
+    /// Answer on `0x1F` again.
+    pub const ENABLE_LEGACY: u8 = 0x02;
+}
+
+/// A reply, at most [`MAX_REPLY`] bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reply {
+    buf: [u8; MAX_REPLY],
+    len: u8,
+}
+
+impl Reply {
+    /// An empty reply. A master reading it sees only [`PAD`].
+    pub const EMPTY: Reply = Reply {
+        buf: [PAD; MAX_REPLY],
+        len: 0,
+    };
+
+    /// Build a reply from a slice, truncating at [`MAX_REPLY`].
+    pub fn new(bytes: &[u8]) -> Self {
+        let n = bytes.len().min(MAX_REPLY);
+        let mut buf = [PAD; MAX_REPLY];
+        buf[..n].copy_from_slice(&bytes[..n]);
+        Self { buf, len: n as u8 }
+    }
+
+    /// A one-byte reply.
+    pub const fn one(v: u8) -> Self {
+        let mut buf = [PAD; MAX_REPLY];
+        buf[0] = v;
+        Self { buf, len: 1 }
+    }
+
+    /// A little-endian `u16` reply.
+    pub const fn u16le(v: u16) -> Self {
+        let mut buf = [PAD; MAX_REPLY];
+        buf[0] = v as u8;
+        buf[1] = (v >> 8) as u8;
+        Self { buf, len: 2 }
+    }
+
+    /// A little-endian `u32` reply.
+    pub const fn u32le(v: u32) -> Self {
+        let mut buf = [PAD; MAX_REPLY];
+        buf[0] = v as u8;
+        buf[1] = (v >> 8) as u8;
+        buf[2] = (v >> 16) as u8;
+        buf[3] = (v >> 24) as u8;
+        Self { buf, len: 4 }
+    }
+
+    /// Bytes to clock out, in wire order.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len as usize]
+    }
+}
+
+/// Everything a v2 read can be answered from.
+///
+/// Assembled by the firmware from state the scan task publishes. The hot read
+/// deliberately does **not** go through here -- it is served straight out of
+/// the event ring by the ISR, which is the whole point of the register.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Snapshot {
+    /// Events waiting, before clamping to [`BURST_MAX`].
+    pub fifo_count: u8,
+    /// The FIFO dropped an event since the flag was last cleared.
+    pub overflowed: bool,
+    /// Sequence number the next hot read will carry.
+    pub seq: u8,
+    /// Pending interrupt flags, see [`irq`].
+    pub irq_flags: u16,
+    /// Which flags drive the attention line.
+    pub irq_mask: u16,
+    /// Behaviour flags, see [`cfg`].
+    pub config: u16,
+    /// `debounce_ms, period_ms, hold_ms, repeat_ms`.
+    pub scan_cfg: [u8; 4],
+    /// Capability bitmap, see [`caps`].
+    pub caps: u32,
+    /// Caps lock active.
+    pub capslock: bool,
+    /// Num lock active.
+    pub numlock: bool,
+    /// Modifier bitmap, see [`mods`].
+    pub mod_bits: u8,
+    /// Battery is charging.
+    pub charging: bool,
+    /// VBUS present.
+    pub vbus: bool,
+    /// Battery is low.
+    pub low_batt: bool,
+    /// Headphones inserted.
+    pub hp_present: bool,
+    /// Raw column bitmaps, as the legacy `0x0C` register reports them.
+    pub matrix: [u8; 9],
+    /// Joystick and button bits.
+    pub js_bits: u8,
+    /// LCD backlight, linear.
+    pub bl_lcd: u8,
+    /// Keyboard backlight, linear.
+    pub bl_key: u8,
+    /// Indicator LED mode.
+    pub led: u8,
+}
+
+impl Snapshot {
+    /// Status byte 0 of the hot block, see [`s0`].
+    pub const fn s0(&self) -> u8 {
+        let mut v = if self.fifo_count > s0::COUNT_MASK {
+            s0::COUNT_MASK
+        }
+        else {
+            self.fifo_count
+        };
+
+        if self.overflowed {
+            v |= s0::OVERFLOW;
+        }
+        if self.irq_flags & self.irq_mask != 0 {
+            v |= s0::IRQ_PENDING;
+        }
+        v
+    }
+
+    /// Status byte 1 of the hot block, see [`s1`].
+    pub const fn s1(&self) -> u8 {
+        let mut v = 0;
+        if self.capslock {
+            v |= s1::CAPSLOCK;
+        }
+        if self.numlock {
+            v |= s1::NUMLOCK;
+        }
+        if self.mod_bits != 0 {
+            v |= s1::ANY_MOD;
+        }
+        if self.irq_flags & irq::PMU_EVENT != 0 {
+            v |= s1::PMU_EVENT;
+        }
+        if self.charging {
+            v |= s1::CHARGING;
+        }
+        if self.vbus {
+            v |= s1::VBUS;
+        }
+        if self.low_batt {
+            v |= s1::LOW_BATT;
+        }
+        if self.hp_present {
+            v |= s1::HP_PRESENT;
+        }
+        v
+    }
+
+    /// How many events the next hot read will carry.
+    pub const fn burst_count(&self) -> u8 {
+        if self.fifo_count as usize > BURST_MAX {
+            BURST_MAX as u8
+        }
+        else {
+            self.fifo_count
+        }
+    }
+
+    /// The lock bitmap, see [`locks`].
+    pub const fn lock_bits(&self) -> u8 {
+        let mut v = 0;
+        if self.capslock {
+            v |= locks::CAPS;
+        }
+        if self.numlock {
+            v |= locks::NUM;
+        }
+        v
+    }
+
+    /// The four-byte hot-block header, which [`Reg::Status`] returns on its
+    /// own and the hot read returns ahead of the events.
+    pub const fn header(&self) -> [u8; 4] {
+        [self.s0(), self.s1(), self.seq, self.burst_count()]
+    }
+}
+
+/// Build the reply for a register byte.
+///
+/// Returns `None` for a register that does not exist **and** for one that
+/// exists but is not implemented in this firmware. Refusing rather than
+/// inventing zeros is what keeps [`Reg::Caps`] worth reading: every bit it
+/// sets is a register that answers here.
+///
+/// A refusal cannot become a NACK on the wire. By the time the register byte
+/// has been received the slave has already acknowledged its own address, and
+/// I²C gives it no way to take that back mid-read; the firmware pads with
+/// [`PAD`] and raises [`irq::ERROR`] instead. The honest signal a host should
+/// act on is the capability bitmap, not the shape of a reply.
+///
+/// [`Reg::KeyEvents`] returns only the header here. The events are appended by
+/// the ISR straight from the ring, because popping them is a side effect that
+/// must not happen until the master actually clocks the bytes out.
+pub fn read(reg_byte: u8, snap: &Snapshot) -> Option<Reply> {
+    let reg = Reg::from_u8(reg_byte)?;
+
+    let r = match reg {
+        Reg::WhoAmI => Reply::new(&WHO_AM_I),
+        Reg::FwVersion => Reply::new(&FW_VERSION),
+        Reg::Caps => Reply::u32le(snap.caps),
+
+        Reg::Status => Reply::new(&snap.header()),
+        Reg::IrqFlags => Reply::u16le(snap.irq_flags),
+        Reg::IrqMask => Reply::u16le(snap.irq_mask),
+        Reg::Config => Reply::u16le(snap.config),
+        Reg::ScanCfg => Reply::new(&snap.scan_cfg),
+
+        /* Header only; the ISR appends the events. */
+        Reg::KeyEvents => Reply::new(&snap.header()),
+
+        Reg::KeyState => {
+            let mut buf = [0u8; 12];
+            buf[..9].copy_from_slice(&snap.matrix);
+            buf[9] = snap.js_bits;
+            buf[10] = snap.mod_bits;
+            buf[11] = snap.lock_bits();
+            Reply::new(&buf)
+        }
+
+        Reg::ModLock => Reply::new(&[snap.mod_bits, snap.lock_bits()]),
+        Reg::FifoCtl => Reply::one(snap.s0()),
+
+        Reg::BlLcd => Reply::one(snap.bl_lcd),
+        Reg::BlKey => Reply::one(snap.bl_key),
+        Reg::Led => Reply::one(snap.led),
+
+        /* Not implemented yet. The matching capability bits are clear, so a
+         * host that respects them never asks.
+         */
+        Reg::Audio
+        | Reg::PmuSummary
+        | Reg::PmuCtl
+        | Reg::PmuXfer
+        | Reg::PmuXferResult
+        | Reg::PowerCtl
+        | Reg::PowerState
+        | Reg::Scratch
+        | Reg::Rtc
+        | Reg::PanicInfo
+        | Reg::LogRead
+        | Reg::Unlock => return None,
+
+        /* Write-only. */
+        Reg::ProtoCtl => return None,
+    };
+
+    Some(r)
+}
+
+/// Something a v2 write asks the firmware to do.
+///
+/// Returned rather than applied so the decision stays host-testable and the
+/// ISR does no work beyond handing the outcome to the owning task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Write {
+    /// Clear the set bits of [`Reg::IrqFlags`]. Write-1-to-clear.
+    ClearIrqFlags(u16),
+    /// Replace [`Reg::IrqMask`].
+    SetIrqMask(u16),
+    /// Replace [`Reg::Config`].
+    SetConfig(u16),
+    /// Replace [`Reg::ScanCfg`].
+    SetScanCfg([u8; 4]),
+    /// Force the lock state, see [`locks`].
+    SetLocks(u8),
+    /// A [`fifo_ctl`] opcode.
+    FifoCtl(u8),
+    /// Set the LCD backlight, linear 0-255.
+    SetBlLcd(u8),
+    /// Set the keyboard backlight, linear 0-255.
+    SetBlKey(u8),
+    /// Set the indicator LED mode.
+    SetLed(u8),
+    /// A [`proto_ctl`] opcode.
+    ProtoCtl(u8),
+}
+
+/// Decode a write.
+///
+/// `data` is everything after the register byte. Returns `None` if the
+/// register is unknown, not writable, not implemented, or the payload is
+/// short. A short payload is refused outright rather than zero-extended:
+/// acting on half a `u16` would leave a mask in a state neither side asked
+/// for, and the master has no way to tell.
+///
+/// As with [`read`], a refusal raises [`irq::ERROR`] rather than NACKing --
+/// the write has already been acknowledged byte by byte by the time it can be
+/// judged.
+pub fn write(reg_byte: u8, data: &[u8]) -> Option<Write> {
+    let reg = Reg::from_u8(reg_byte)?;
+
+    let u16le = |d: &[u8]| -> Option<u16> {
+        match d {
+            [a, b, ..] => Some(u16::from_le_bytes([*a, *b])),
+            _ => None,
+        }
+    };
+
+    match reg {
+        Reg::IrqFlags => u16le(data).map(Write::ClearIrqFlags),
+        Reg::IrqMask => u16le(data).map(Write::SetIrqMask),
+        Reg::Config => u16le(data).map(Write::SetConfig),
+
+        Reg::ScanCfg => match data {
+            [a, b, c, d, ..] => Some(Write::SetScanCfg([*a, *b, *c, *d])),
+            _ => None,
+        },
+
+        /* Only the lock byte is writable; the modifier byte reflects physical
+         * keys and accepting a value for it would be a lie.
+         */
+        Reg::ModLock => match data {
+            [_, l, ..] => Some(Write::SetLocks(*l)),
+            _ => None,
+        },
+
+        Reg::FifoCtl => data.first().copied().map(Write::FifoCtl),
+        Reg::BlLcd => data.first().copied().map(Write::SetBlLcd),
+        Reg::BlKey => data.first().copied().map(Write::SetBlKey),
+        Reg::Led => data.first().copied().map(Write::SetLed),
+        Reg::ProtoCtl => data.first().copied().map(Write::ProtoCtl),
+
+        _ => None,
     }
 }

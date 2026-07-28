@@ -6,10 +6,11 @@ use embassy_stm32::peripherals::{TIM1, TIM3};
 use embassy_time::{Duration, Instant, Ticker};
 
 use picocalc_proto::keymap::{BTN_BASE, NUM_BTNS, NUM_COLS, NUM_KEYS, NUM_ROWS};
-use picocalc_proto::legacy;
 use picocalc_proto::state::Action;
+use picocalc_proto::{legacy, v2, Keyboard};
 
-use crate::shared;
+use crate::shared::{self, Published, RING};
+use crate::irq_line;
 
 /// Scan period.  The stock firmware polls at 16ms; there is no reason to be
 /// that slow, and halving it halves worst-case key latency.
@@ -166,12 +167,22 @@ pub async fn scan_task(
     let mut raw = [false; NUM_KEYS];
     let mut matrix = [0xffu8; 9];
 
+    /* The keyboard state machine lives here now rather than behind a mutex.
+     * The I2C interrupt reads only what this task publishes, so nothing it
+     * touches needs to be reachable from an interrupt.
+     */
+
+    let mut keyboard = Keyboard::new();
+    let mut bl_lcd = legacy::LCD_BACKLIGHT_STEP as u8 * 2;
+    let mut bl_key = 0u8;
+    let mut led = 0u8;
+
     /* Apply the boot defaults so the panel is lit before anything talks to
      * us.  The stock firmware does the same in setup().
      */
 
-    apply_lcd(&mut lcd_pwm, legacy::LCD_BACKLIGHT_STEP as u8 * 2);
-    apply_kbd(&mut kbd_pwm, 0);
+    apply_lcd(&mut lcd_pwm, bl_lcd);
+    apply_kbd(&mut kbd_pwm, bl_key);
 
     loop {
         ticker.next().await;
@@ -183,71 +194,81 @@ pub async fn scan_task(
         let stable = scanner.stable;
         let js = js_bits(&stable);
 
-        /* Collect the actions first, then apply them outside the lock: the
-         * backlight helpers touch timer registers and must not run with the
-         * shared state borrowed.
+        /* Requests the I2C interrupt left for us. Applied before the scan so
+         * a chord in the same pass wins, which is what a user pressing keys
+         * while a host writes would expect.
          */
+
+        if let Some(v) = shared::take_request(&shared::REQ_BL_LCD) {
+            bl_lcd = v;
+            apply_lcd(&mut lcd_pwm, bl_lcd);
+        }
+        if let Some(v) = shared::take_request(&shared::REQ_BL_KEY) {
+            bl_key = v;
+            apply_kbd(&mut kbd_pwm, bl_key);
+        }
+        if let Some(v) = shared::take_request(&shared::REQ_LED) {
+            led = v;
+        }
+        if let Some(v) = shared::take_request(&shared::REQ_LOCKS) {
+            keyboard.set_locks(v & v2::locks::CAPS != 0, v & v2::locks::NUM != 0);
+        }
+
+        let overflow_on =
+            shared::CONFIG.load(core::sync::atomic::Ordering::Relaxed)
+                & v2::cfg::OVERFLOW_OVERWRITE
+                != 0;
 
         let mut lcd_step = 0i32;
         let mut kbd_step = 0i32;
+        let mut pushed = false;
 
-        shared::with(|s| {
-            s.matrix = matrix;
-            s.js_bits = js;
-
-            let fifo = &mut s.fifo;
-            let overflow_on =
-                s.keyboard.cfg() & picocalc_proto::state::cfg::OVERFLOW_ON != 0;
-
-            s.keyboard.process(now, &stable, &mut |action| match action {
-                Action::Key(ev) => {
-                    if overflow_on {
-                        fifo.push_force(ev);
-                    }
-                    else {
-                        fifo.push(ev);
-                    }
+        keyboard.process(now, &stable, &mut |action| match action {
+            Action::Key(ev) => {
+                if overflow_on {
+                    RING.push_force(ev);
                 }
-                Action::LcdBacklight(d) => lcd_step += d,
-                Action::KbdBacklight(d) => kbd_step += d,
-                Action::ShowBattery => { /* handled by the PMU task later */ }
-                Action::LockChanged { .. } => {}
-            });
+                else {
+                    RING.push(ev);
+                }
+                pushed = true;
+            }
+            Action::LcdBacklight(d) => lcd_step += d,
+            Action::KbdBacklight(d) => kbd_step += d,
+            Action::ShowBattery => { /* handled by the PMU task later */ }
+            Action::LockChanged { .. } => shared::set_flags(v2::irq::LOCK_CHANGED),
         });
 
         if lcd_step != 0 {
-            let v = shared::with(|s| {
-                s.lcd_backlight = legacy::step_lcd_backlight(s.lcd_backlight, lcd_step);
-                s.lcd_backlight
-            });
-            apply_lcd(&mut lcd_pwm, v);
+            bl_lcd = legacy::step_lcd_backlight(bl_lcd, lcd_step);
+            apply_lcd(&mut lcd_pwm, bl_lcd);
         }
 
         if kbd_step != 0 {
-            let v = shared::with(|s| {
-                s.kbd_backlight = legacy::step_kbd_backlight(s.kbd_backlight, kbd_step);
-                s.kbd_backlight
-            });
-            apply_kbd(&mut kbd_pwm, v);
+            bl_key = legacy::step_kbd_backlight(bl_key, kbd_step);
+            apply_kbd(&mut kbd_pwm, bl_key);
         }
 
-        /* Backlight writes arriving over I2C are applied here too, since this
-         * task owns the timers.
+        /* One short critical section, spanning a struct copy and nothing
+         * else.  The old design held the lock across this whole loop body,
+         * which is a lock the I2C interrupt would have waited behind while a
+         * master was already clocking SCL.
          */
 
-        let (lcd_dirty, lcd_v, kbd_dirty, kbd_v) = shared::with(|s| {
-            let r = (s.lcd_bl_dirty, s.lcd_backlight, s.kbd_bl_dirty, s.kbd_backlight);
-            s.lcd_bl_dirty = false;
-            s.kbd_bl_dirty = false;
-            r
+        shared::publish(Published {
+            matrix,
+            js_bits: js,
+            mod_bits: keyboard.mod_bits(),
+            capslock: keyboard.capslock(),
+            numlock: keyboard.numlock(),
+            bl_lcd,
+            bl_key,
+            led,
+            battery: 0,
         });
 
-        if lcd_dirty {
-            apply_lcd(&mut lcd_pwm, lcd_v);
-        }
-
-        if kbd_dirty {
-            apply_kbd(&mut kbd_pwm, kbd_v);
+        if pushed {
+            irq_line::update();
         }
     }
 }
