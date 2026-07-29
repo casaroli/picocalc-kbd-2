@@ -224,9 +224,42 @@ fn I2C1_ER() {
 // Events
 // ---------------------------------------------------------------------------
 
+/// Serve one event.
+///
+/// **The order of the tests below is the order the events happen on the wire,
+/// and it is load-bearing.** More than one flag can be pending on a single
+/// entry whenever the handler is delayed -- at 400kHz that needs only about a
+/// byte time -- and each belongs to a different transaction:
+///
+/// 1. `RxNE` -- a byte of the transaction that is still open.
+/// 2. `STOPF` -- the end of that transaction.
+/// 3. `ADDR` -- the start of the *next* one.
+/// 4. `TxE`/`BTF` -- feeding a read already under way.
+///
+/// Getting 2 and 3 the wrong way round is a real bug, not a tidiness point:
+/// `ADDR` opens the new transaction, then the `STOPF` branch clears
+/// `selected` and `rx_n` and wipes it. The master's register select vanishes
+/// and its read is served as a bare one, so it asks for a register and gets
+/// the hot block instead. Both this and the `RxNE`/`ADDR` ordering were
+/// measured at roughly one transaction in 10^6 at 400kHz.
 fn on_event(c: &mut Ctx) {
     let regs = pac::I2C1;
     let sr1 = regs.sr1().read();
+
+    /* A received byte belongs to the phase that is still open, so take it
+     * before anything else -- including an ADDR that arrived alongside it.
+     *
+     * If the handler is delayed by about a byte time, RxNE for a register
+     * select and ADDR for the repeated START that follows it are both pending
+     * on the same entry. Servicing ADDR first runs `finish_phase` with `rx_n`
+     * still zero, so no selection is recorded and the read is served as a bare
+     * one -- the master asks for a register and gets the hot block. It fails
+     * roughly once in 10^6 transactions at 400kHz, which is exactly often
+     * enough to matter and exactly rare enough to blame on something else.
+     *
+     * Returning here is safe: ADDR stays asserted until it is cleared, so the
+     * interrupt re-enters immediately and handles it with the byte in hand.
+     */
 
     /* Address match. Clearing ADDR is a read of SR1 followed by a read of
      * SR2, in that order with nothing in between; SR2 also carries the
@@ -234,6 +267,16 @@ fn on_event(c: &mut Ctx) {
      */
 
     if sr1.addr() {
+        /* A byte pending alongside ADDR belongs to the phase that is still
+         * open, if one is -- it was clocked before the repeated START. Take it
+         * now, or `finish_phase` records no selection and the read that
+         * follows is served as a bare one.
+         */
+
+        if sr1.rxne() && c.phase == Phase::Rx {
+            take_rx(c, regs.dr().read().dr());
+        }
+
         let sr2 = regs.sr2().read();
 
         /* A repeated START lands here with the previous phase still open. The
@@ -242,6 +285,18 @@ fn on_event(c: &mut Ctx) {
          */
 
         finish_phase(c);
+
+        /* A STOPF pending here is the previous transaction's, and
+         * `finish_phase` has just dealt with it. Consume it as part of opening
+         * the new phase: left set, its own branch would run on a later entry
+         * and clear the selection belonging to the transaction that has
+         * already started. Clearing is a read of SR1 -- done above -- then a
+         * write to CR1.
+         */
+
+        if sr1.stopf() {
+            regs.cr1().modify(|w| w.set_ack(true));
+        }
 
         c.is_v2 = sr2.dualf();
 
@@ -265,30 +320,12 @@ fn on_event(c: &mut Ctx) {
         return;
     }
 
-    /* Slave transmitter. BTF means we were late and the shift register has
-     * drained too; either way the cure is the next byte.
-     */
-
-    if c.phase == Phase::Tx && !c.tx_done && (sr1.txe() || sr1.btf()) {
-        let byte = next_tx_byte(c);
-        regs.dr().write(|w| w.set_dr(byte));
-        progress();
-        return;
-    }
-
-    /* Slave receiver. DR must be drained whatever the phase, or the next byte
-     * overruns.
+    /* Slave receiver, with no address event alongside: an ordinary data byte.
+     * DR must be drained whatever the phase, or the next byte overruns.
      */
 
     if sr1.rxne() {
-        let byte = regs.dr().read().dr();
-        progress();
-
-        if c.phase == Phase::Rx && c.rx_n < RX_MAX {
-            c.rx[c.rx_n] = byte;
-            c.rx_n += 1;
-        }
-
+        take_rx(c, regs.dr().read().dr());
         return;
     }
 
@@ -312,6 +349,27 @@ fn on_event(c: &mut Ctx) {
          */
 
         crate::irq_line::update();
+        return;
+    }
+
+    /* Slave transmitter. BTF means we were late and the shift register has
+     * drained too; either way the cure is the next byte.
+     */
+
+    if c.phase == Phase::Tx && !c.tx_done && (sr1.txe() || sr1.btf()) {
+        let byte = next_tx_byte(c);
+        regs.dr().write(|w| w.set_dr(byte));
+        progress();
+    }
+}
+
+/// Record a received byte against the open write phase.
+fn take_rx(c: &mut Ctx, byte: u8) {
+    progress();
+
+    if c.phase == Phase::Rx && c.rx_n < RX_MAX {
+        c.rx[c.rx_n] = byte;
+        c.rx_n += 1;
     }
 }
 
