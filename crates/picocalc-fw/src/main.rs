@@ -353,8 +353,17 @@ async fn i2c1_watchdog_task() -> ! {
      * the 50ms the gate asks for.
      */
 
+    /* 5 x 5ms of no movement, plus the recovery itself, still inside the 50ms
+     * the gate asks for.
+     *
+     * Deliberately not tighter. Recovery is a SWRST, which resets the whole
+     * peripheral -- own-addresses included -- so a spurious one costs a
+     * completely deaf slave until the reconfiguration lands. Three strikes
+     * fired part way through a soak once and took the bus down for good.
+     */
+
     const POLL_MS: u64 = 5;
-    const STRIKES: u8 = 3;
+    const STRIKES: u8 = 5;
 
     let mut last = 0u32;
     let mut strikes = 0u8;

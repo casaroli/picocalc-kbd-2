@@ -146,18 +146,7 @@ fn ctx() -> &'static mut Ctx {
 /// `main` constructs and then leaks. This adds the slave settings that matter
 /// and hands the peripheral to the handlers below.
 pub fn init() {
-    let regs = pac::I2C1;
-
-    regs.cr1().modify(|w| {
-        w.set_ack(true);
-        w.set_nostretch(false);
-    });
-
-    regs.cr2().modify(|w| {
-        w.set_itevten(true);
-        w.set_itbufen(true);
-        w.set_iterren(true);
-    });
+    configure();
 
     /* Equal priorities, so the event and error handlers cannot preempt each
      * other. `ctx()`'s soundness rests on exactly that.
@@ -170,6 +159,55 @@ pub fn init() {
         interrupt::I2C1_EV.enable();
         interrupt::I2C1_ER.enable();
     }
+}
+
+/// APB1 in MHz, which is what `CR2.FREQ` must be told.
+///
+/// 8MHz HSE -> PLL x9 -> 72MHz SYSCLK, APB1 prescaler 2.
+const PCLK1_MHZ: u8 = 36;
+
+/// Program every slave register the peripheral needs.
+///
+/// **Everything here is reset by `SWRST`**, which is why this exists as one
+/// routine rather than as setup scattered through [`init`]: `recover()` issues
+/// a `SWRST` and must put all of it back. Leaving `OAR1`/`OAR2` unprogrammed
+/// after a reset gives a slave that acknowledges no address at all -- the bus
+/// scan simply stops finding it -- and leaving `CR2`'s interrupt enables off
+/// gives one that never raises an event. Both are silent failures.
+fn configure() {
+    let regs = pac::I2C1;
+
+    regs.cr1().modify(|w| w.set_pe(false));
+
+    regs.cr2().modify(|w| w.set_freq(PCLK1_MHZ));
+
+    /* OA1 serves the legacy protocol, OA2 the new one. The 7-bit address sits
+     * in bits [7:1] of OAR1, and bit 14 must be written as 1 -- the reference
+     * manual requires it and the peripheral misbehaves otherwise.
+     */
+
+    regs.oar1().write(|w| {
+        w.set_add((legacy::ADDRESS as u16) << 1);
+        w.set_addmode(i2c_vals::Addmode::BIT7);
+        w.0 |= 1 << 14;
+    });
+
+    regs.oar2().write(|w| {
+        w.set_add2(v2::ADDRESS);
+        w.set_endual(i2c_vals::Endual::DUAL);
+    });
+
+    regs.cr1().modify(|w| {
+        w.set_pe(true);
+        w.set_ack(true);
+        w.set_nostretch(false);
+    });
+
+    regs.cr2().modify(|w| {
+        w.set_itevten(true);
+        w.set_itbufen(true);
+        w.set_iterren(true);
+    });
 }
 
 #[interrupt]
@@ -701,11 +739,13 @@ pub fn recover() {
         cortex_m::asm::delay(HALF_BIT);
         regs.cr1().modify(|w| w.set_swrst(false));
 
-        regs.cr1().modify(|w| {
-            w.set_pe(true);
-            w.set_ack(true);
-            w.set_nostretch(false);
-        });
+        /* SWRST resets the whole peripheral, own-addresses and interrupt
+         * enables included, so everything has to go back. Re-enabling PE and
+         * ACK alone leaves a slave that answers no address and interrupts on
+         * nothing.
+         */
+
+        configure();
 
         shared::set_flags(v2::irq::ERROR);
 
