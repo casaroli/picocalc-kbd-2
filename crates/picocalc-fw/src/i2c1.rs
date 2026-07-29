@@ -50,7 +50,7 @@ use picocalc_proto::legacy::{self, RegId};
 use picocalc_proto::v2;
 use picocalc_proto::{KeyEvent, KeyState};
 
-use crate::shared::{self, RING};
+use crate::shared::{self, diag, RING};
 
 /// Longest write worth keeping: a register byte plus the widest payload, which
 /// is [`v2::Reg::ScanCfg`]'s four bytes.
@@ -274,6 +274,7 @@ fn on_event(c: &mut Ctx) {
          */
 
         if sr1.rxne() && c.phase == Phase::Rx {
+            diag::bump(v2::diag::RXNE_AT_ADDR);
             take_rx(c, regs.dr().read().dr());
         }
 
@@ -295,10 +296,12 @@ fn on_event(c: &mut Ctx) {
          */
 
         if sr1.stopf() {
+            diag::bump(v2::diag::STOPF_AT_ADDR);
             regs.cr1().modify(|w| w.set_ack(true));
         }
 
         c.is_v2 = sr2.dualf();
+        set_in_xfer(true);
 
         if sr2.tra() {
             begin_read(c);
@@ -341,6 +344,7 @@ fn on_event(c: &mut Ctx) {
         c.phase = Phase::Idle;
         c.selected = None;
         c.rx_n = 0;
+        set_in_xfer(false);
 
         /* The ring may have just drained, or a write may have changed the
          * mask. Either way the attention line is stale until this runs, and
@@ -367,9 +371,14 @@ fn on_event(c: &mut Ctx) {
 fn take_rx(c: &mut Ctx, byte: u8) {
     progress();
 
-    if c.phase == Phase::Rx && c.rx_n < RX_MAX {
-        c.rx[c.rx_n] = byte;
-        c.rx_n += 1;
+    if c.phase == Phase::Rx {
+        if c.rx_n < RX_MAX {
+            c.rx[c.rx_n] = byte;
+            c.rx_n += 1;
+        }
+        else {
+            diag::bump(v2::diag::RX_FULL);
+        }
     }
 }
 
@@ -402,6 +411,8 @@ fn on_error(c: &mut Ctx) {
      */
 
     if sr1.berr() {
+        diag::bump(v2::diag::BERR);
+
         regs.sr1().write(|w| {
             w.0 = !0;
             w.set_berr(false);
@@ -409,6 +420,8 @@ fn on_error(c: &mut Ctx) {
     }
 
     if sr1.arlo() {
+        diag::bump(v2::diag::ARLO);
+
         regs.sr1().write(|w| {
             w.0 = !0;
             w.set_arlo(false);
@@ -417,6 +430,8 @@ fn on_error(c: &mut Ctx) {
     }
 
     if sr1.ovr() {
+        diag::bump(v2::diag::OVR);
+
         regs.sr1().write(|w| {
             w.0 = !0;
             w.set_ovr(false);
@@ -438,6 +453,7 @@ fn abandon(c: &mut Ctx) {
     c.hot = false;
     c.tx_done = false;
     c.rx_n = 0;
+    set_in_xfer(false);
 
     pac::I2C1.cr1().modify(|w| w.set_ack(true));
 }
@@ -506,6 +522,13 @@ fn begin_read(c: &mut Ctx) {
     c.tx[..c.tx_len].copy_from_slice(&hdr);
     c.hot = true;
     c.hot_count = snap.burst_count() as usize;
+
+    /* A read served as the hot block when the master had selected a register
+     * is the defect this counter exists for. During a pure register-read
+     * workload it must not move.
+     */
+
+    diag::bump(v2::diag::BARE_READ);
 
     shared::SEQ.fetch_add(1, Ordering::Relaxed);
 }
@@ -720,9 +743,22 @@ fn progress() {
     PROGRESS.fetch_add(1, Ordering::Relaxed);
 }
 
-/// True while the peripheral believes a transaction is in progress.
+/// True while a transaction is open, as the handler sees it.
+///
+/// **Deliberately not `SR2.BUSY`.** Reading SR1 and then SR2 is what clears
+/// ADDR, so polling SR2 from a task races the handler's own address sequence
+/// and can clear ADDR behind its back. This flag costs one atomic store per
+/// transaction and cannot perturb the peripheral at all.
 pub fn bus_busy() -> bool {
-    pac::I2C1.sr2().read().busy()
+    IN_XFER.load(Ordering::Relaxed)
+}
+
+/// Set while the handler has a transaction open.
+static IN_XFER: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+fn set_in_xfer(open: bool) {
+    IN_XFER.store(open, Ordering::Relaxed);
 }
 
 /// Unwedge a bus whose master died mid-byte and left SDA held low.
@@ -806,6 +842,7 @@ pub fn recover() {
         configure();
 
         shared::set_flags(v2::irq::ERROR);
+        diag::bump(v2::diag::RECOVER);
 
         let c = ctx();
         c.phase = Phase::Idle;
@@ -814,6 +851,7 @@ pub fn recover() {
         c.hot = false;
         c.tx_done = false;
         c.rx_n = 0;
+        set_in_xfer(false);
     });
 }
 

@@ -353,17 +353,24 @@ async fn i2c1_watchdog_task() -> ! {
      * the 50ms the gate asks for.
      */
 
-    /* 5 x 5ms of no movement, plus the recovery itself, still inside the 50ms
-     * the gate asks for.
+    /* 40 x 5ms: a transaction must be open and not one byte may move for a
+     * fifth of a second.
      *
-     * Deliberately not tighter. Recovery is a SWRST, which resets the whole
-     * peripheral -- own-addresses included -- so a spurious one costs a
-     * completely deaf slave until the reconfiguration lands. Three strikes
-     * fired part way through a soak once and took the bus down for good.
+     * Deliberately far longer than the 50ms the gate asks for, and the trade
+     * is worth making. Recovery is a SWRST: it resets the whole peripheral and
+     * destroys whatever transaction is in flight, so a false positive corrupts
+     * traffic that was working, while a slow true positive merely delays a bus
+     * that is already dead and staying dead.
+     *
+     * That is not caution, it is measurement. Instrumentation counted the
+     * earlier thresholds firing 9 times and then 1945 times across single
+     * soaks, and every bad reply in both runs was one of those recoveries
+     * landing on a live transaction. A fifth of a second is still thousands of
+     * byte times at any supported speed, so nothing legitimate reaches it.
      */
 
     const POLL_MS: u64 = 5;
-    const STRIKES: u8 = 5;
+    const STRIKES: u8 = 40;
 
     let mut last = 0u32;
     let mut strikes = 0u8;

@@ -220,6 +220,46 @@ pub fn attention() -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Diagnostics
+// ---------------------------------------------------------------------------
+
+/// Free-running counters behind [`v2::Reg::Diag`].
+///
+/// These exist to answer a question two rounds of code reading could not: when
+/// a register read is served as a bare one, which path lost the selection. A
+/// host reads them before and after a soak and takes the difference.
+pub mod diag {
+    use core::sync::atomic::{AtomicU16, Ordering};
+
+    use picocalc_proto::v2;
+
+    #[allow(clippy::declare_interior_mutable_const)]
+    const ZERO: AtomicU16 = AtomicU16::new(0);
+
+    static COUNTERS: [AtomicU16; v2::DIAG_COUNT] = [ZERO; v2::DIAG_COUNT];
+
+    /// Count one occurrence. Safe from the interrupt.
+    pub fn bump(which: usize) {
+        if which < v2::DIAG_COUNT {
+            COUNTERS[which].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// The counters, little-endian, in [`v2::diag`] order.
+    pub fn encode() -> [u8; v2::DIAG_LEN] {
+        let mut out = [0u8; v2::DIAG_LEN];
+
+        for (i, c) in COUNTERS.iter().enumerate() {
+            let v = c.load(Ordering::Relaxed).to_le_bytes();
+            out[2 * i] = v[0];
+            out[2 * i + 1] = v[1];
+        }
+
+        out
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Snapshots
 // ---------------------------------------------------------------------------
 
@@ -249,6 +289,7 @@ pub fn v2_snapshot() -> v2::Snapshot {
         bl_lcd: p.bl_lcd,
         bl_key: p.bl_key,
         led: p.led,
+        diag: diag::encode(),
     }
 }
 

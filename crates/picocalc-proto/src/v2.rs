@@ -53,6 +53,8 @@ pub enum Reg {
     ModLock = 0x0A,
     /// FIFO control, 1 byte: `0x01` flush, `0x02` clear overflow.
     FifoCtl = 0x0B,
+    /// Diagnostic counters, [`DIAG_LEN`] bytes. See [`diag`].
+    Diag = 0x0F,
     /// LCD backlight, linear 0-255. **0 is truly off**, unlike legacy.
     BlLcd = 0x10,
     /// Keyboard backlight, linear 0-255.
@@ -108,6 +110,7 @@ impl Reg {
             0x09 => Some(Self::KeyState),
             0x0A => Some(Self::ModLock),
             0x0B => Some(Self::FifoCtl),
+            0x0F => Some(Self::Diag),
             0x10 => Some(Self::BlLcd),
             0x11 => Some(Self::BlKey),
             0x12 => Some(Self::Led),
@@ -362,6 +365,40 @@ pub const MAX_REPLY: usize = HOT_BLOCK_LEN;
 /// keycodes.
 pub const PAD: u8 = 0x00;
 
+/// Number of diagnostic counters in [`Reg::Diag`].
+pub const DIAG_COUNT: usize = 8;
+
+/// Length of [`Reg::Diag`]: [`DIAG_COUNT`] little-endian `u16`s.
+pub const DIAG_LEN: usize = 2 * DIAG_COUNT;
+
+/// Index of each counter within [`Reg::Diag`].
+///
+/// These exist to answer one question that inspection could not: when a
+/// register read is served as a bare one, which path lost the selection. They
+/// are free-running and wrap; a host reads them before and after and takes the
+/// difference.
+pub mod diag {
+    /// Reads served as the hot block because no register was selected. During
+    /// a pure register-read workload this should not move at all.
+    pub const BARE_READ: usize = 0;
+    /// A received byte was drained inside the ADDR handler, meaning it arrived
+    /// alongside the address event.
+    pub const RXNE_AT_ADDR: usize = 1;
+    /// A STOPF was consumed inside the ADDR handler, meaning the previous
+    /// transaction's stop and this one's start were seen together.
+    pub const STOPF_AT_ADDR: usize = 2;
+    /// Receiver overrun: a byte was lost.
+    pub const OVR: usize = 3;
+    /// Bus error. The errata says these can be spurious.
+    pub const BERR: usize = 4;
+    /// Arbitration lost.
+    pub const ARLO: usize = 5;
+    /// Bus recoveries performed.
+    pub const RECOVER: usize = 6;
+    /// A write ran past the receive buffer.
+    pub const RX_FULL: usize = 7;
+}
+
 /// Modifier bitmap, byte 10 of [`Reg::KeyState`] and byte 0 of
 /// [`Reg::ModLock`].
 ///
@@ -504,6 +541,8 @@ pub struct Snapshot {
     pub bl_key: u8,
     /// Indicator LED mode.
     pub led: u8,
+    /// Diagnostic counters, already encoded. See [`diag`].
+    pub diag: [u8; DIAG_LEN],
 }
 
 impl Snapshot {
@@ -628,6 +667,7 @@ pub fn read(reg_byte: u8, snap: &Snapshot) -> Option<Reply> {
 
         Reg::ModLock => Reply::new(&[snap.mod_bits, snap.lock_bits()]),
         Reg::FifoCtl => Reply::one(snap.s0()),
+        Reg::Diag => Reply::new(&snap.diag),
 
         Reg::BlLcd => Reply::one(snap.bl_lcd),
         Reg::BlKey => Reply::one(snap.bl_key),
