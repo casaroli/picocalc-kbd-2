@@ -396,13 +396,32 @@ fn on_error(c: &mut Ctx) {
             w.set_af(false);
         });
 
-        /* Stop feeding DR. What was handed over is consumed at the STOP or
-         * repeated START that follows.
+        /* This is the end of the transaction, and the only notice of it we
+         * will get.
+         *
+         * STOPF is set only for a stop that follows an *acknowledge*, and a
+         * master ends a read by NACKing the byte it does not want -- so no
+         * STOPF ever arrives for a read. Waiting for one leaves the events
+         * handed out uncommitted and the transaction apparently open: the
+         * master re-reads the same burst forever, and on an otherwise idle
+         * bus the recovery watchdog eventually fires and discards them.
+         *
+         * That hid completely under back-to-back traffic, where the next
+         * ADDR closed the phase before anything noticed.
          */
 
         if c.phase == Phase::Tx {
             c.tx_done = true;
             c.hot_count = c.peeked;
+
+            finish_phase(c);
+
+            c.phase = Phase::Idle;
+            c.selected = None;
+            c.rx_n = 0;
+            set_in_xfer(false);
+
+            crate::irq_line::update();
         }
     }
 
