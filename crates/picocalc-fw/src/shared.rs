@@ -27,7 +27,7 @@ use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU8, Ordering};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::blocking_mutex::Mutex;
 
-use picocalc_proto::{legacy, v2};
+use picocalc_proto::{legacy, pmu as proto_pmu, v2};
 
 use crate::ring::Ring;
 
@@ -75,7 +75,9 @@ pub const fn caps_bits() -> u32 {
         | v2::caps::BURST_EVENTS
         | v2::caps::IRQ_LINE
         | v2::caps::RAW_MATRIX
-        | v2::caps::BL_LINEAR;
+        | v2::caps::BL_LINEAR
+        | v2::caps::PMU_SUMMARY
+        | v2::caps::PMU_MAILBOX;
 
     /* PA13 is left as SWDIO in a dev-swd build, so PICO_EN is not ours to
      * drive and saying otherwise would be a lie a host could act on.
@@ -114,9 +116,6 @@ pub struct Published {
     pub bl_key: u8,
     /// Indicator LED mode.
     pub led: u8,
-    /// Battery percentage with the charging flag in bit 7. Zero until the PMU
-    /// lands.
-    pub battery: u8,
 }
 
 impl Published {
@@ -130,7 +129,6 @@ impl Published {
             bl_lcd: legacy::LCD_BACKLIGHT_STEP as u8 * 2,
             bl_key: 0,
             led: 0,
-            battery: 0,
         }
     }
 }
@@ -260,6 +258,144 @@ pub mod diag {
 }
 
 // ---------------------------------------------------------------------------
+// PMU
+// ---------------------------------------------------------------------------
+
+/// State shared between the I2C1 interrupt and the PMU task.
+///
+/// The PMU task is the only thing that ever touches I2C2, and it is a task
+/// rather than an interrupt because an AXP2101 transaction takes hundreds of
+/// microseconds -- far too long to do while a host is clocking SCL at us. So
+/// nothing here does PMU work; it hands work over and takes answers back.
+pub mod pmu {
+    use core::cell::RefCell;
+    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+    use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+    use embassy_sync::blocking_mutex::Mutex;
+
+    use picocalc_proto::pmu::{Summary, Xfer, XferResult};
+
+    /// The cached summary. Written by the PMU task, read by the interrupt.
+    static SUMMARY: Mutex<CriticalSectionRawMutex, RefCell<Summary>> =
+        Mutex::new(RefCell::new(Summary::UNKNOWN));
+
+    /// Replace the cached summary. PMU task only.
+    pub fn publish(s: Summary) {
+        SUMMARY.lock(|c| *c.borrow_mut() = s);
+    }
+
+    /// Take a copy of the cached summary.
+    pub fn summary() -> Summary {
+        SUMMARY.lock(|c| *c.borrow())
+    }
+
+    /// The pending mailbox request, if the task has not collected it yet.
+    static REQUEST: Mutex<CriticalSectionRawMutex, RefCell<Option<Xfer>>> =
+        Mutex::new(RefCell::new(None));
+
+    /// The outcome of the most recent mailbox request.
+    static RESULT: Mutex<CriticalSectionRawMutex, RefCell<XferResult>> =
+        Mutex::new(RefCell::new(XferResult::IDLE));
+
+    /// Submit a mailbox request. Interrupt side.
+    ///
+    /// A submission arriving while one is in flight replaces it. The
+    /// alternative -- refusing -- would make the mailbox's behaviour depend on
+    /// timing the host cannot observe, and a host that submits twice without
+    /// reading the result in between has already told us it does not want the
+    /// first answer.
+    pub fn submit(x: Xfer, status: u8) {
+        REQUEST.lock(|c| *c.borrow_mut() = Some(x));
+        set_result(XferResult::bare(status));
+    }
+
+    /// Take the pending request. PMU task side.
+    pub fn take_request() -> Option<Xfer> {
+        REQUEST.lock(|c| c.borrow_mut().take())
+    }
+
+    /// Record an outcome.
+    pub fn set_result(r: XferResult) {
+        RESULT.lock(|c| *c.borrow_mut() = r);
+    }
+
+    /// The most recent outcome.
+    pub fn result() -> XferResult {
+        RESULT.lock(|c| *c.borrow())
+    }
+
+    /// A pending [`picocalc_proto::pmu::ctl_op`], as `1 << 16 | op << 8 | arg`.
+    ///
+    /// The presence bit is part of the same word rather than a separate flag,
+    /// so the request can never be half-published: any `op`/`arg` pair is a
+    /// legal value, including one that would collide with a sentinel.
+    static CTL_REQ: AtomicU32 = AtomicU32::new(0);
+
+    /// Submit a control opcode. Interrupt side.
+    pub fn request_ctl(op: u8, arg: u8) {
+        let word = 1 << 16 | (op as u32) << 8 | arg as u32;
+        CTL_REQ.store(word, Ordering::Relaxed);
+    }
+
+    /// Take a pending control opcode. PMU task side.
+    pub fn take_ctl() -> Option<(u8, u8)> {
+        match CTL_REQ.swap(0, Ordering::Relaxed) {
+            0 => None,
+            w => Some(((w >> 8) as u8, w as u8)),
+        }
+    }
+
+    /// The last control opcode and its outcome, as
+    /// [`picocalc_proto::v2::Reg::PmuCtl`] reports them.
+    static CTL_STATE: AtomicU32 = AtomicU32::new(0);
+
+    /// Record how a control opcode went.
+    pub fn set_ctl_state(op: u8, status: u8) {
+        CTL_STATE.store((op as u32) << 8 | status as u32, Ordering::Relaxed);
+    }
+
+    /// The last control opcode and its outcome.
+    pub fn ctl_state() -> [u8; 2] {
+        let v = CTL_STATE.load(Ordering::Relaxed);
+        [(v >> 8) as u8, v as u8]
+    }
+
+    /// True while privileged mailbox writes are armed.
+    static UNLOCKED: AtomicBool = AtomicBool::new(false);
+
+    /// Set when the arming happens, so the scan task can start its timer.
+    static ARMED: AtomicBool = AtomicBool::new(false);
+
+    /// Arm privileged writes. Interrupt side.
+    ///
+    /// Takes effect immediately rather than waiting for the scan task to notice
+    /// -- a host that writes the magic and the privileged register back to back
+    /// at 400kHz would otherwise lose a race against an 8ms tick, which is
+    /// exactly the kind of intermittent refusal that is impossible to debug
+    /// from the far side of an I²C bus.
+    pub fn arm_unlock() {
+        UNLOCKED.store(true, Ordering::Relaxed);
+        ARMED.store(true, Ordering::Relaxed);
+    }
+
+    /// True if privileged writes are currently armed.
+    pub fn unlocked() -> bool {
+        UNLOCKED.load(Ordering::Relaxed)
+    }
+
+    /// Take the "just armed" edge. Scan task side.
+    pub fn take_armed() -> bool {
+        ARMED.swap(false, Ordering::Relaxed)
+    }
+
+    /// Disarm. Scan task side, once the window has elapsed.
+    pub fn disarm() {
+        UNLOCKED.store(false, Ordering::Relaxed);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Snapshots
 // ---------------------------------------------------------------------------
 
@@ -267,6 +403,7 @@ pub mod diag {
 pub fn v2_snapshot() -> v2::Snapshot {
     let p = published();
     let scan_cfg = SCAN_CFG.load(Ordering::Relaxed).to_le_bytes();
+    let pm = pmu::summary();
 
     v2::Snapshot {
         fifo_count: RING.len() as u8,
@@ -280,9 +417,12 @@ pub fn v2_snapshot() -> v2::Snapshot {
         capslock: p.capslock,
         numlock: p.numlock,
         mod_bits: p.mod_bits,
-        charging: p.battery & legacy::BAT_CHARGING != 0,
-        vbus: false,
-        low_batt: false,
+        charging: pm.has(proto_pmu::flags::CHARGING),
+        vbus: pm.has(proto_pmu::flags::VBUS_PRESENT),
+        low_batt: pm.has(proto_pmu::flags::LOW_BATT),
+        /* No headphone detect yet; PA_EN is held low and nothing reads the
+         * jack.
+         */
         hp_present: false,
         matrix: p.matrix,
         js_bits: p.js_bits,
@@ -290,6 +430,9 @@ pub fn v2_snapshot() -> v2::Snapshot {
         bl_key: p.bl_key,
         led: p.led,
         diag: diag::encode(),
+        pmu: pm,
+        pmu_xfer: pmu::result(),
+        pmu_ctl: pmu::ctl_state(),
     }
 }
 
@@ -303,7 +446,12 @@ pub fn legacy_snapshot() -> legacy::Snapshot {
         numlock: p.numlock,
         lcd_backlight: p.bl_lcd,
         kbd_backlight: p.bl_key,
-        battery: p.battery,
+        /* Read straight from the PMU cache rather than routed through the
+         * published block. The scan task has nothing to add to it, and going
+         * the long way round would mean the battery a legacy client sees lagged
+         * the one a v2 client sees by up to one scan period.
+         */
+        battery: pmu::summary().legacy_byte(),
         matrix: p.matrix,
         js_bits: p.js_bits,
         popped: None,

@@ -47,14 +47,23 @@ use embassy_stm32::pac::gpio::vals as gpio_vals;
 use embassy_stm32::pac::i2c::vals as i2c_vals;
 
 use picocalc_proto::legacy::{self, RegId};
+use picocalc_proto::pmu;
 use picocalc_proto::v2;
 use picocalc_proto::{KeyEvent, KeyState};
 
 use crate::shared::{self, diag, RING};
 
-/// Longest write worth keeping: a register byte plus the widest payload, which
-/// is [`v2::Reg::ScanCfg`]'s four bytes.
+/// Longest write worth keeping: a register byte plus the widest payload.
+///
+/// The widest is [`v2::Reg::PmuXfer`], whose body is `op, reg, len` and up to
+/// [`pmu::XFER_MAX_DATA`] bytes of data. A byte past this is dropped and
+/// counted in [`v2::diag::RX_FULL`], and a dropped byte would turn a mailbox
+/// write into a shorter one the host never sent -- which [`pmu::judge`] would
+/// then refuse as [`pmu::status::BAD`]. The assertion below is what keeps the
+/// two definitions from drifting apart in silence.
 const RX_MAX: usize = 8;
+
+const _: () = assert!(RX_MAX >= 1 + 3 + pmu::XFER_MAX_DATA);
 
 /// What the master is doing right now.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -678,6 +687,38 @@ fn apply_v2_write(c: &mut Ctx) {
         v2::Write::ProtoCtl(op) => {
             set_legacy_enabled(op == v2::proto_ctl::ENABLE_LEGACY)
         }
+
+        v2::Write::PmuCtl { op, arg } => {
+            if pmu::ctl_known(op) {
+                shared::pmu::request_ctl(op, arg);
+                shared::pmu::set_ctl_state(op, pmu::status::BUSY);
+            }
+            else {
+                shared::pmu::set_ctl_state(op, pmu::status::BAD);
+                shared::set_flags(v2::irq::ERROR);
+            }
+        }
+
+        /* The denylist is applied here, in the interrupt, rather than in the
+         * PMU task. It is a comparison against a fourteen-entry constant array,
+         * so it costs nothing, and doing it here means a refused write reports
+         * DENIED at 0x23 immediately instead of BUSY for up to one PMU tick
+         * first. A host testing that its write was refused should not have to
+         * poll to find out.
+         */
+        v2::Write::PmuXfer { xfer, body_len } => {
+            let verdict = pmu::judge(&xfer, body_len, shared::pmu::unlocked());
+
+            if verdict == pmu::status::OK {
+                shared::pmu::submit(xfer, pmu::status::BUSY);
+            }
+            else {
+                shared::pmu::set_result(pmu::XferResult::bare(verdict));
+                shared::set_flags(v2::irq::MAILBOX_DONE);
+            }
+        }
+
+        v2::Write::Unlock => shared::pmu::arm_unlock(),
     }
 }
 

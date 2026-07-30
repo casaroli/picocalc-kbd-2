@@ -14,9 +14,11 @@
 #![no_std]
 #![no_main]
 
+mod axp2101;
 mod bootloader;
 mod i2c1;
 mod irq_line;
+mod pmu;
 mod ring;
 mod scan;
 mod shared;
@@ -29,6 +31,7 @@ use embassy_stm32::gpio::{
 use embassy_stm32::i2c::{
     Address, AddrMask, Config as I2cConfig, I2c, OwnAddresses, SlaveAddrConfig, OA2,
 };
+use embassy_stm32::exti::ExtiInput;
 use embassy_stm32::time::Hertz;
 use embassy_stm32::timer::simple_pwm::{PwmPin, SimplePwm};
 use embassy_stm32::usart::{Config as UartConfig, Uart};
@@ -221,14 +224,34 @@ async fn main(spawner: Spawner) {
     //
     // Blocking on purpose.  On the F1, DMA1 channels 4 and 5 are shared
     // between I2C2 and USART1, and USART1 is the debug console.
+    //
+    // The timeout is cut from the driver's one-second default to 10ms.  A
+    // blocking transfer stalls the executor, and therefore the key scan, for
+    // as long as it takes; a second of that on a bus with a stuck SDA would
+    // look exactly like a firmware hang.  10ms is two orders of magnitude
+    // longer than any transaction here needs.
 
-    let _pmu: I2c<'_, embassy_stm32::mode::Blocking, embassy_stm32::i2c::Master> =
+    let mut pmu_cfg = I2cConfig::default();
+    pmu_cfg.timeout = embassy_time::Duration::from_millis(10);
+
+    let pmu_i2c: I2c<'_, embassy_stm32::mode::Blocking, embassy_stm32::i2c::Master> =
         I2c::new_blocking::<_, AfioRemapNotApplicable>(
             p.I2C2,
             p.PB10,
             p.PB11,
-            I2cConfig::default(),
+            pmu_cfg,
         );
+
+    /* PC9 is the AXP2101's IRQ pin: open-drain, active low, and with no
+     * pull-up on the board, so it needs the STM32's internal one -- the same
+     * arrangement as PC10 into the Pico, and the same trap if it is skipped.
+     *
+     * EXTI lines are shared by pin number across ports, so taking EXTI9 here
+     * is what stops PA9 or PB9 ever having one.  Nothing else wants it: PA9 is
+     * the console's TX and PB9 is I2C1's SDA.
+     */
+
+    let pmu_irq = ExtiInput::new(p.PC9, p.EXTI9, Pull::Up, Irqs);
 
     // --- Backlights ----------------------------------------------------
 
@@ -326,6 +349,10 @@ async fn main(spawner: Spawner) {
     }
 
     if let Ok(t) = i2c1_watchdog_task() {
+        spawner.spawn(t);
+    }
+
+    if let Ok(t) = pmu::pmu_task(pmu_i2c, pmu_irq) {
         spawner.spawn(t);
     }
 

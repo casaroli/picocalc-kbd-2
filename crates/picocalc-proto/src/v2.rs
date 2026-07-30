@@ -8,6 +8,7 @@
 //! repeated-START is supported, so a poll is one transaction.
 
 use crate::event::{KeyEvent, KeyState};
+use crate::pmu;
 
 /// 7-bit I²C address of the new protocol.
 pub const ADDRESS: u8 = 0x1E;
@@ -543,6 +544,13 @@ pub struct Snapshot {
     pub led: u8,
     /// Diagnostic counters, already encoded. See [`diag`].
     pub diag: [u8; DIAG_LEN],
+    /// Cached PMU state, refreshed by the PMU task rather than read on demand.
+    pub pmu: pmu::Summary,
+    /// Outcome of the most recent mailbox transfer.
+    pub pmu_xfer: pmu::XferResult,
+    /// The last [`pmu::ctl_op`] submitted and how it went: `op` then a
+    /// [`pmu::status`] code.
+    pub pmu_ctl: [u8; 2],
 }
 
 impl Snapshot {
@@ -673,24 +681,26 @@ pub fn read(reg_byte: u8, snap: &Snapshot) -> Option<Reply> {
         Reg::BlKey => Reply::one(snap.bl_key),
         Reg::Led => Reply::one(snap.led),
 
+        Reg::PmuSummary => Reply::new(&snap.pmu.encode()),
+        Reg::PmuCtl => Reply::new(&snap.pmu_ctl),
+        Reg::PmuXferResult => Reply::new(&snap.pmu_xfer.encode()),
+
         /* Not implemented yet. The matching capability bits are clear, so a
          * host that respects them never asks.
          */
         Reg::Audio
-        | Reg::PmuSummary
-        | Reg::PmuCtl
-        | Reg::PmuXfer
-        | Reg::PmuXferResult
         | Reg::PowerCtl
         | Reg::PowerState
         | Reg::Scratch
         | Reg::Rtc
         | Reg::PanicInfo
-        | Reg::LogRead
-        | Reg::Unlock => return None,
+        | Reg::LogRead => return None,
 
-        /* Write-only. */
-        Reg::ProtoCtl => return None,
+        /* Write-only. Reading Unlock would be a way to ask whether the guard
+         * is currently off, which is not a question worth answering: a host
+         * that armed it knows, and one that did not has no use for the answer.
+         */
+        Reg::ProtoCtl | Reg::PmuXfer | Reg::Unlock => return None,
     };
 
     Some(r)
@@ -722,6 +732,24 @@ pub enum Write {
     SetLed(u8),
     /// A [`proto_ctl`] opcode.
     ProtoCtl(u8),
+    /// A [`pmu::ctl_op`] opcode and its argument.
+    PmuCtl {
+        /// See [`pmu::ctl_op`].
+        op: u8,
+        /// Opcode-specific argument.
+        arg: u8,
+    },
+    /// A mailbox submission, with the length of the payload it arrived in so
+    /// that [`pmu::judge`] can tell a short write from a complete one.
+    PmuXfer {
+        /// The decoded request.
+        xfer: pmu::Xfer,
+        /// Length of the whole `0x22` body.
+        body_len: usize,
+    },
+    /// The [`pmu::unlock::MAGIC`] was written to [`Reg::Unlock`]. Arms
+    /// privileged mailbox writes for [`pmu::UNLOCK_MS`].
+    Unlock,
 }
 
 /// Decode a write.
@@ -768,6 +796,36 @@ pub fn write(reg_byte: u8, data: &[u8]) -> Option<Write> {
         Reg::BlKey => data.first().copied().map(Write::SetBlKey),
         Reg::Led => data.first().copied().map(Write::SetLed),
         Reg::ProtoCtl => data.first().copied().map(Write::ProtoCtl),
+
+        Reg::PmuCtl => match data {
+            [op] => Some(Write::PmuCtl { op: *op, arg: 0 }),
+            [op, arg, ..] => Some(Write::PmuCtl {
+                op: *op,
+                arg: *arg,
+            }),
+            _ => None,
+        },
+
+        /* A malformed submission is deliberately *not* refused here. Refusing
+         * would raise irq::ERROR and leave PmuXferResult reporting whatever the
+         * previous transfer did, so a host could not tell "you sent nonsense"
+         * from "your transfer is still running". Decoding it and letting
+         * pmu::judge return status::BAD puts the answer where the host is
+         * already looking.
+         */
+        Reg::PmuXfer => pmu::Xfer::decode(data).map(|xfer| Write::PmuXfer {
+            xfer,
+            body_len: data.len(),
+        }),
+
+        Reg::Unlock => {
+            if pmu::unlock::matches(data) {
+                Some(Write::Unlock)
+            }
+            else {
+                None
+            }
+        }
 
         _ => None,
     }

@@ -21,6 +21,7 @@ pub mod event;
 pub mod keycode;
 pub mod keymap;
 pub mod legacy;
+pub mod pmu;
 pub mod state;
 pub mod v2;
 

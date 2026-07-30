@@ -74,18 +74,23 @@ fn an_unimplemented_register_nacks() {
     let s = snap();
     for reg in [
         Reg::Audio,
-        Reg::PmuSummary,
-        Reg::PmuCtl,
-        Reg::PmuXfer,
-        Reg::PmuXferResult,
         Reg::PowerCtl,
         Reg::PowerState,
         Reg::Scratch,
         Reg::Rtc,
         Reg::PanicInfo,
         Reg::LogRead,
-        Reg::Unlock,
     ] {
+        assert!(read(reg as u8, &s).is_none(), "{reg:?} should NACK");
+    }
+}
+
+/// Some registers exist, are implemented, and still refuse to be read, because
+/// reading them would mean answering a question they do not have.
+#[test]
+fn the_write_only_registers_nack_reads() {
+    let s = snap();
+    for reg in [Reg::ProtoCtl, Reg::PmuXfer, Reg::Unlock] {
         assert!(read(reg as u8, &s).is_none(), "{reg:?} should NACK");
     }
 }

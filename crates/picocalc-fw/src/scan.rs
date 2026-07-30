@@ -7,7 +7,7 @@ use embassy_time::{Duration, Instant, Ticker};
 
 use picocalc_proto::keymap::{BTN_BASE, NUM_BTNS, NUM_COLS, NUM_KEYS, NUM_ROWS};
 use picocalc_proto::state::Action;
-use picocalc_proto::{legacy, v2, Keyboard};
+use picocalc_proto::{legacy, pmu, v2, Keyboard};
 
 use crate::shared::{self, Published, RING};
 use crate::irq_line;
@@ -177,6 +177,13 @@ pub async fn scan_task(
     let mut bl_key = 0u8;
     let mut led = 0u8;
 
+    /* When the PMU denylist was last armed, if it is armed. The arming itself
+     * happens in the I2C interrupt and takes effect there and then; only the
+     * expiry needs a clock, and this task already has one.
+     */
+
+    let mut unlocked_at: Option<u32> = None;
+
     /* Apply the boot defaults so the panel is lit before anything talks to
      * us.  The stock firmware does the same in setup().
      */
@@ -214,6 +221,22 @@ pub async fn scan_task(
             keyboard.set_locks(v & v2::locks::CAPS != 0, v & v2::locks::NUM != 0);
         }
 
+        /* Expire the PMU unlock. Re-arming restarts the window rather than
+         * extending the old one, which is what a host holding the guard open
+         * across a sequence of writes would expect.
+         */
+
+        if shared::pmu::take_armed() {
+            unlocked_at = Some(now);
+        }
+
+        if let Some(at) = unlocked_at {
+            if now.wrapping_sub(at) >= pmu::UNLOCK_MS {
+                shared::pmu::disarm();
+                unlocked_at = None;
+            }
+        }
+
         let overflow_on =
             shared::CONFIG.load(core::sync::atomic::Ordering::Relaxed)
                 & v2::cfg::OVERFLOW_OVERWRITE
@@ -235,7 +258,13 @@ pub async fn scan_task(
             }
             Action::LcdBacklight(d) => lcd_step += d,
             Action::KbdBacklight(d) => kbd_step += d,
-            Action::ShowBattery => { /* handled by the PMU task later */ }
+            /* The percentage exists now -- shared::pmu::summary() has it -- but
+             * flashing D201 one to three times is a two-second animation, and
+             * PC13 belongs to nobody: main() leaks the Output so the pin holds
+             * its state past the end of main. Giving the LED an owner is the
+             * backlight-and-battery milestone's job, not this one's.
+             */
+            Action::ShowBattery => {}
             Action::LockChanged { .. } => shared::set_flags(v2::irq::LOCK_CHANGED),
         });
 
@@ -264,7 +293,6 @@ pub async fn scan_task(
             bl_lcd,
             bl_key,
             led,
-            battery: 0,
         });
 
         if pushed {
