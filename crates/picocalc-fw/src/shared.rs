@@ -90,6 +90,7 @@ pub const fn caps_bits() -> u32 {
         | v2::caps::PMU_SUMMARY
         | v2::caps::PMU_MAILBOX
         | v2::caps::LATENCY_STATS
+        | v2::caps::BOOTLOADER_ENTRY
         | AUDIO_CAP;
 
     /* PA13 is left as SWDIO in a dev-swd build, so PICO_EN is not ours to
@@ -187,6 +188,16 @@ pub static REQ_LED: AtomicU16 = AtomicU16::new(NO_REQUEST);
 pub static REQ_LOCKS: AtomicU16 = AtomicU16::new(NO_REQUEST);
 /// Requested amplifier mode, see [`v2::audio`].
 pub static REQ_AUDIO: AtomicU16 = AtomicU16::new(NO_REQUEST);
+
+/// Set when a host has asked to be dropped into the ROM bootloader.
+///
+/// A flag rather than an action, because the reset must not happen inside the
+/// I2C interrupt: the master is mid-transaction at that point and would be
+/// left waiting for bytes from a chip that had already restarted. The scan
+/// task performs it a few milliseconds later, by which time the transaction
+/// has ended and the host has its acknowledgement.
+pub static REQ_BOOTLOADER: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
 
 /// Record a request. ISR side.
 pub fn request(cell: &AtomicU16, value: u8) {

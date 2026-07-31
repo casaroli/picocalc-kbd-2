@@ -222,6 +222,18 @@ pub async fn scan_task(
         if let Some(v) = shared::take_request(&shared::REQ_LOCKS) {
             keyboard.set_locks(v & v2::locks::CAPS != 0, v & v2::locks::NUM != 0);
         }
+        /* Honour a bootloader request before anything else this pass.
+         *
+         * This does not return: the magic word goes into the .uninit cell that
+         * survives a reset, and the chip restarts into the ROM bootloader.
+         * Doing it here rather than in the interrupt is what lets the host's
+         * transaction finish first.
+         */
+
+        if shared::REQ_BOOTLOADER.load(core::sync::atomic::Ordering::Relaxed) {
+            crate::bootloader::request();
+        }
+
         if let Some(v) = shared::take_request(&shared::REQ_AUDIO) {
             if v2::audio::known(v) {
                 audio_mode = v;
@@ -377,14 +389,20 @@ impl Audio {
 
     /// True if something is in the socket.
     ///
-    /// `HP_DET` sits under a 100k pull-up to ALDO4 with the jack's detect
-    /// contact pulling it down, so **low means inserted**.  With no pin to
-    /// read, report nothing inserted: that is the state in which the speakers
-    /// are the right output, which is the useful default for a board whose
-    /// jack cannot be sensed.
+    /// **High means inserted**, which is the opposite of what the schematic
+    /// suggests and was got wrong once here.  R507 is a 100k pull-up to ALDO4,
+    /// so the obvious reading is that the jack pulls it down -- but the
+    /// socket's detect contact is closed to ground while it is *empty* and
+    /// opens when a plug lifts it, so the pull-up only wins once something is
+    /// in.  Confirmed twice: the stock firmware drops `PA_EN` on HIGH
+    /// (`check_hp_det()`), and this board reports HIGH with an empty socket.
+    ///
+    /// With no pin to read, report nothing inserted: that is the state in
+    /// which the speakers are the right output, and the useful default for a
+    /// board whose jack cannot be sensed.
     pub fn headphones(&self) -> bool {
         match &self.hp_det {
-            Some(pin) => pin.is_low(),
+            Some(pin) => pin.is_high(),
             None => false,
         }
     }

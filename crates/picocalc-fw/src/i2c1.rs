@@ -731,6 +731,21 @@ fn apply_v2_write(c: &mut Ctx) {
         }
 
         v2::Write::Unlock => shared::pmu::arm_unlock(),
+
+        /* Only one opcode of the power register is implemented, and it is the
+         * one that needs no power state machine behind it. The guard is the
+         * same one the PMU denylist uses: entering the bootloader stops the
+         * co-processor being a co-processor until somebody flashes it, which
+         * is not something to do by accident.
+         */
+        v2::Write::PowerCtl { op, arg: _ } => {
+            if op == v2::power_op::BOOTLOADER && shared::pmu::unlocked() {
+                shared::REQ_BOOTLOADER.store(true, Ordering::Relaxed);
+            }
+            else {
+                shared::set_flags(v2::irq::ERROR);
+            }
+        }
     }
 }
 

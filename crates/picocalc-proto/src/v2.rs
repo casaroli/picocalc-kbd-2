@@ -177,6 +177,12 @@ pub mod caps {
     pub const PANIC_INFO: u32 = 1 << 14;
     /// [`Reg::Latency`] answers with real measurements.
     pub const LATENCY_STATS: u32 = 1 << 15;
+    /// [`power_op::BOOTLOADER`] is honoured: the co-processor can be put into
+    /// its ROM bootloader over I²C, so flashing it needs no serial lead.
+    ///
+    /// Deliberately its own bit rather than [`POWER_CTL`], which promises the
+    /// whole power state machine. This is one opcode of it.
+    pub const BOOTLOADER_ENTRY: u32 = 1 << 17;
     /// [`Reg::Audio`] works: the amplifiers can be switched and the headphone
     /// jack is sensed.
     pub const AUDIO: u32 = 1 << 16;
@@ -261,6 +267,20 @@ pub mod power_op {
     pub const SLEEP_HINT: u8 = 0x06;
     /// Inhibit sleep for `arg` milliseconds.
     pub const KEEP_AWAKE: u8 = 0x07;
+
+    /// Reset into the ROM bootloader, ready to be flashed.
+    ///
+    /// **Requires [`Reg::Unlock`] to be armed.** This stops the co-processor
+    /// being a co-processor: no keyboard, no backlight, no PMU service, until
+    /// something writes new firmware. That it is recoverable only by flashing
+    /// is exactly what the guard is for.
+    ///
+    /// The point of it is that the alternative is worse. Entering the
+    /// bootloader otherwise needs a serial lead on an internal header, and a
+    /// lead that has to be right is a lead that is sometimes wrong -- which is
+    /// the failure that prompted this. I²C is the link that is proven working
+    /// by the act of asking.
+    pub const BOOTLOADER: u8 = 0x08;
 }
 
 /// Status byte 0 of the hot block.
@@ -947,6 +967,13 @@ pub enum Write {
     /// The [`pmu::unlock::MAGIC`] was written to [`Reg::Unlock`]. Arms
     /// privileged mailbox writes for [`pmu::UNLOCK_MS`].
     Unlock,
+    /// A [`power_op`] opcode and its argument.
+    PowerCtl {
+        /// See [`power_op`].
+        op: u8,
+        /// Opcode-specific argument.
+        arg: u8,
+    },
 }
 
 /// Decode a write.
@@ -995,6 +1022,15 @@ pub fn write(reg_byte: u8, data: &[u8]) -> Option<Write> {
         Reg::Led => data.first().copied().map(Write::SetLed),
         Reg::Audio => data.first().copied().map(Write::SetAudio),
         Reg::ProtoCtl => data.first().copied().map(Write::ProtoCtl),
+
+        Reg::PowerCtl => match data {
+            [op] => Some(Write::PowerCtl { op: *op, arg: 0 }),
+            [op, arg, ..] => Some(Write::PowerCtl {
+                op: *op,
+                arg: *arg,
+            }),
+            _ => None,
+        },
 
         Reg::PmuCtl => match data {
             [op] => Some(Write::PmuCtl { op: *op, arg: 0 }),

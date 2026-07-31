@@ -432,3 +432,36 @@ fn audio_reads_from_the_snapshot_and_writes_decode() {
         Some(Write::SetAudio(audio::MODE_AUTO))
     );
 }
+
+// ---------------------------------------------------------------------------
+// Bootloader entry
+// ---------------------------------------------------------------------------
+
+/// Entering the bootloader over I2C exists because the alternative is a serial
+/// lead on an internal header, and a lead that has to be right is a lead that
+/// is sometimes wrong. It is guarded because it stops the co-processor being
+/// one until somebody flashes it.
+#[test]
+fn the_bootloader_opcode_decodes_with_and_without_an_argument() {
+    assert_eq!(
+        write(Reg::PowerCtl as u8, &[power_op::BOOTLOADER]),
+        Some(Write::PowerCtl {
+            op: power_op::BOOTLOADER,
+            arg: 0
+        })
+    );
+    assert_eq!(
+        write(Reg::PowerCtl as u8, &[power_op::BOOTLOADER, 0x99]),
+        Some(Write::PowerCtl {
+            op: power_op::BOOTLOADER,
+            arg: 0x99
+        })
+    );
+}
+
+/// Decoding is not permission. Every other power opcode decodes here too and
+/// is refused by the firmware, which is where the unlock is checked.
+#[test]
+fn power_ctl_still_refuses_to_be_read() {
+    assert!(read(Reg::PowerCtl as u8, &snap()).is_none());
+}
