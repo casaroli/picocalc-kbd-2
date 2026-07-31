@@ -248,6 +248,16 @@ pub async fn scan_task(
 
         keyboard.process(now, &stable, &mut |action| match action {
             Action::Key(ev) => {
+                /* Open the latency interval before the push, and only when
+                 * the ring was empty: this is the event that will assert the
+                 * attention line, and it is the host's response to *this* one
+                 * that is worth measuring.
+                 */
+
+                if RING.len() == 0 {
+                    shared::latency::arm();
+                }
+
                 if overflow_on {
                     RING.push_force(ev);
                 }

@@ -77,7 +77,8 @@ pub const fn caps_bits() -> u32 {
         | v2::caps::RAW_MATRIX
         | v2::caps::BL_LINEAR
         | v2::caps::PMU_SUMMARY
-        | v2::caps::PMU_MAILBOX;
+        | v2::caps::PMU_MAILBOX
+        | v2::caps::LATENCY_STATS;
 
     /* PA13 is left as SWDIO in a dev-swd build, so PICO_EN is not ours to
      * drive and saying otherwise would be a lie a host could act on.
@@ -258,6 +259,133 @@ pub mod diag {
 }
 
 // ---------------------------------------------------------------------------
+// Latency
+// ---------------------------------------------------------------------------
+
+/// How long the host takes to collect a keystroke.
+///
+/// This firmware is the only thing that can see both ends of that interval. It
+/// knows when a key was queued -- the same instant the attention line asserted
+/// -- and it knows when the host finished clocking that event out, because it
+/// is the thing being clocked. So the measurement needs no scope, no second
+/// device, and no agreement with the host about anything.
+///
+/// The clock is the Cortex-M3's cycle counter. Reading it is one load, which
+/// is what makes it usable from the I2C interrupt; at 72MHz it wraps every
+/// ~59.6 seconds, far longer than any interval being measured, and the
+/// subtraction is done modulo 2^32 so a wrap between the two reads is still
+/// the right answer.
+pub mod latency {
+    use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
+
+    use picocalc_proto::v2;
+
+    /// Cycles per microsecond at the configured 72MHz system clock.
+    const CYCLES_PER_US: u32 = 72;
+
+    /// Cycle count when the interval opened.
+    static T0: AtomicU32 = AtomicU32::new(0);
+
+    /// True while an interval is open.
+    ///
+    /// Separate from `T0` because zero is a legal cycle count, and because the
+    /// scan task and the interrupt have to agree on whether a measurement is
+    /// in progress without either being able to lock.
+    static ARMED: AtomicBool = AtomicBool::new(false);
+
+    static LAST: AtomicU16 = AtomicU16::new(0);
+    static MIN: AtomicU16 = AtomicU16::new(v2::latency::NO_MIN);
+    static MAX: AtomicU16 = AtomicU16::new(0);
+    static COUNT: AtomicU16 = AtomicU16::new(0);
+    static SUM: AtomicU32 = AtomicU32::new(0);
+
+    /// Read the cycle counter.
+    fn cycles() -> u32 {
+        /* SAFETY: DWT::CYCCNT is a read-only 32-bit register and this is a
+         * plain volatile load of it. It is enabled once at boot by init().
+         */
+
+        unsafe { core::ptr::read_volatile(0xe000_1004 as *const u32) }
+    }
+
+    /// Turn the cycle counter on. Called once, before anything measures.
+    ///
+    /// Both bits are needed and in this order: the debug block gates the whole
+    /// trace unit, and the counter's own enable does nothing while it is off.
+    pub fn init() {
+        unsafe {
+            /* DEMCR.TRCENA */
+
+            let demcr = 0xe000_edfc as *mut u32;
+            core::ptr::write_volatile(demcr, core::ptr::read_volatile(demcr) | 1 << 24);
+
+            /* DWT.CTRL.CYCCNTENA */
+
+            let ctrl = 0xe000_1000 as *mut u32;
+            core::ptr::write_volatile(ctrl, core::ptr::read_volatile(ctrl) | 1);
+        }
+    }
+
+    /// Open an interval. Scan task only, and only for a key queued into an
+    /// empty ring.
+    ///
+    /// Arming on every key would measure the queueing delay of the *last* one
+    /// rather than the host's response to the first, and it is the first that
+    /// the attention line signalled. A second key arriving while an interval
+    /// is open is therefore ignored rather than restarting it.
+    pub fn arm() {
+        if !ARMED.swap(true, Ordering::Relaxed) {
+            T0.store(cycles(), Ordering::Relaxed);
+        }
+    }
+
+    /// Close an interval and record it. Interrupt side, at the end of a read
+    /// that handed over at least one event.
+    pub fn sample() {
+        if !ARMED.swap(false, Ordering::Relaxed) {
+            return;
+        }
+
+        let dt = cycles().wrapping_sub(T0.load(Ordering::Relaxed));
+        let us = dt / CYCLES_PER_US;
+
+        let us = if us > v2::latency::SATURATED as u32 {
+            v2::latency::SATURATED
+        }
+        else {
+            us as u16
+        };
+
+        LAST.store(us, Ordering::Relaxed);
+        COUNT.fetch_add(1, Ordering::Relaxed);
+        SUM.fetch_add(us as u32, Ordering::Relaxed);
+
+        MIN.fetch_min(us, Ordering::Relaxed);
+        MAX.fetch_max(us, Ordering::Relaxed);
+    }
+
+    /// Discard every sample.
+    pub fn reset() {
+        LAST.store(0, Ordering::Relaxed);
+        MIN.store(v2::latency::NO_MIN, Ordering::Relaxed);
+        MAX.store(0, Ordering::Relaxed);
+        COUNT.store(0, Ordering::Relaxed);
+        SUM.store(0, Ordering::Relaxed);
+    }
+
+    /// The statistics, as the register reports them.
+    pub fn stats() -> v2::Latency {
+        v2::Latency {
+            last_us: LAST.load(Ordering::Relaxed),
+            min_us: MIN.load(Ordering::Relaxed),
+            max_us: MAX.load(Ordering::Relaxed),
+            count: COUNT.load(Ordering::Relaxed),
+            sum_us: SUM.load(Ordering::Relaxed),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // PMU
 // ---------------------------------------------------------------------------
 
@@ -430,6 +558,7 @@ pub fn v2_snapshot() -> v2::Snapshot {
         bl_key: p.bl_key,
         led: p.led,
         diag: diag::encode(),
+        latency: latency::stats(),
         pmu: pm,
         pmu_xfer: pmu::result(),
         pmu_ctl: pmu::ctl_state(),

@@ -611,6 +611,15 @@ fn finish_phase(c: &mut Ctx) {
     match c.phase {
         Phase::Tx => {
             if c.hot {
+                /* The host has clocked the bytes out by the time this runs,
+                 * so this is the far end of the latency interval the scan
+                 * task opened when the first of these events was queued.
+                 */
+
+                if c.peeked > 0 {
+                    shared::latency::sample();
+                }
+
                 RING.commit(c.peeked);
             }
 
@@ -673,6 +682,8 @@ fn apply_v2_write(c: &mut Ctx) {
         }
 
         v2::Write::SetLocks(l) => shared::request(&shared::REQ_LOCKS, l),
+
+        v2::Write::ResetLatency => shared::latency::reset(),
 
         v2::Write::FifoCtl(op) => match op {
             v2::fifo_ctl::FLUSH => RING.flush(),

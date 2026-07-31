@@ -54,6 +54,9 @@ pub enum Reg {
     ModLock = 0x0A,
     /// FIFO control, 1 byte: `0x01` flush, `0x02` clear overflow.
     FifoCtl = 0x0B,
+    /// Key-to-host latency statistics, [`latency::LEN`] bytes. See
+    /// [`latency`]. Any write resets them.
+    Latency = 0x0E,
     /// Diagnostic counters, [`DIAG_LEN`] bytes. See [`diag`].
     Diag = 0x0F,
     /// LCD backlight, linear 0-255. **0 is truly off**, unlike legacy.
@@ -111,6 +114,7 @@ impl Reg {
             0x09 => Some(Self::KeyState),
             0x0A => Some(Self::ModLock),
             0x0B => Some(Self::FifoCtl),
+            0x0E => Some(Self::Latency),
             0x0F => Some(Self::Diag),
             0x10 => Some(Self::BlLcd),
             0x11 => Some(Self::BlKey),
@@ -171,6 +175,8 @@ pub mod caps {
     pub const PICO_EN_CONTROLLABLE: u32 = 1 << 13;
     /// Panic info is retained across a reset.
     pub const PANIC_INFO: u32 = 1 << 14;
+    /// [`Reg::Latency`] answers with real measurements.
+    pub const LATENCY_STATS: u32 = 1 << 15;
 }
 
 /// Interrupt flags, [`Reg::IrqFlags`], u16.
@@ -426,6 +432,118 @@ pub mod locks {
     pub const NUM: u8 = 1 << 1;
 }
 
+/// Key-to-host latency, [`Reg::Latency`].
+///
+/// # What is actually being measured
+///
+/// The firmware is the only thing on either side of this link that can see
+/// both ends of it. It knows the instant a keypress was queued -- which is
+/// also the instant the attention line asserted -- and it knows the instant
+/// the host finished clocking that event out, because it is the thing being
+/// clocked. The difference is the whole of the host's response time, and it
+/// needs no instrument and no second device to measure.
+///
+/// The clock is the Cortex-M3's cycle counter, so the resolution is one CPU
+/// cycle and the cost in the interrupt is a single load.
+///
+/// **The interval starts only when an event is queued into an *empty* ring.**
+/// A burst arriving while the host is already being told about the first one
+/// would otherwise report the queueing delay of the last key rather than the
+/// response time to the first, and it is the first that the attention line
+/// signalled.
+pub mod latency {
+    /// Length of [`crate::v2::Reg::Latency`] on the wire.
+    pub const LEN: usize = 12;
+
+    /// Value reported for `min` before any sample has been taken.
+    ///
+    /// A minimum has to start at the top of the range to be lowered by the
+    /// first sample, and `0` would be indistinguishable from a real reading
+    /// of zero on a fast host.
+    pub const NO_MIN: u16 = u16::MAX;
+
+    /// Reported when a measurement exceeded what the field can hold.
+    ///
+    /// Saturating rather than wrapping: a host that sees this knows the
+    /// answer is "longer than 65 ms", which is true and useful, where a
+    /// wrapped value would be a small number that is false.
+    pub const SATURATED: u16 = u16::MAX;
+}
+
+/// A decoded [`Reg::Latency`] block.
+///
+/// `count` and `sum` are free-running and wrap. A host takes two readings and
+/// divides the differences, which gives the mean over exactly the interval it
+/// chose and needs no agreement with the firmware about when to reset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Latency {
+    /// The most recent measurement, in microseconds.
+    pub last_us: u16,
+    /// The smallest seen, or [`latency::NO_MIN`] if there are no samples.
+    pub min_us: u16,
+    /// The largest seen.
+    pub max_us: u16,
+    /// Samples taken, wrapping.
+    pub count: u16,
+    /// Sum of every measurement in microseconds, wrapping.
+    pub sum_us: u32,
+}
+
+impl Latency {
+    /// The state before anything has been measured.
+    pub const EMPTY: Latency = Latency {
+        last_us: 0,
+        min_us: latency::NO_MIN,
+        max_us: 0,
+        count: 0,
+        sum_us: 0,
+    };
+
+    /// Encode into wire bytes.
+    pub const fn encode(&self) -> [u8; latency::LEN] {
+        let last = self.last_us.to_le_bytes();
+        let min = self.min_us.to_le_bytes();
+        let max = self.max_us.to_le_bytes();
+        let cnt = self.count.to_le_bytes();
+        let sum = self.sum_us.to_le_bytes();
+
+        [
+            last[0], last[1], min[0], min[1], max[0], max[1], cnt[0], cnt[1],
+            sum[0], sum[1], sum[2], sum[3],
+        ]
+    }
+
+    /// Decode from wire bytes.
+    pub const fn decode(b: &[u8; latency::LEN]) -> Self {
+        Self {
+            last_us: u16::from_le_bytes([b[0], b[1]]),
+            min_us: u16::from_le_bytes([b[2], b[3]]),
+            max_us: u16::from_le_bytes([b[4], b[5]]),
+            count: u16::from_le_bytes([b[6], b[7]]),
+            sum_us: u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+        }
+    }
+
+    /// Mean of every sample so far, or `None` if there are none.
+    ///
+    /// Only meaningful until `count` or `sum_us` wraps; prefer differencing
+    /// two readings.
+    pub const fn mean_us(&self) -> Option<u32> {
+        if self.count == 0 {
+            None
+        }
+        else {
+            Some(self.sum_us / self.count as u32)
+        }
+    }
+}
+
+impl Default for Latency {
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
 /// [`Reg::FifoCtl`] write opcodes.
 pub mod fifo_ctl {
     /// Discard every queued event.
@@ -544,6 +662,8 @@ pub struct Snapshot {
     pub led: u8,
     /// Diagnostic counters, already encoded. See [`diag`].
     pub diag: [u8; DIAG_LEN],
+    /// Key-to-host latency statistics. See [`Latency`].
+    pub latency: Latency,
     /// Cached PMU state, refreshed by the PMU task rather than read on demand.
     pub pmu: pmu::Summary,
     /// Outcome of the most recent mailbox transfer.
@@ -675,6 +795,7 @@ pub fn read(reg_byte: u8, snap: &Snapshot) -> Option<Reply> {
 
         Reg::ModLock => Reply::new(&[snap.mod_bits, snap.lock_bits()]),
         Reg::FifoCtl => Reply::one(snap.s0()),
+        Reg::Latency => Reply::new(&snap.latency.encode()),
         Reg::Diag => Reply::new(&snap.diag),
 
         Reg::BlLcd => Reply::one(snap.bl_lcd),
@@ -724,6 +845,9 @@ pub enum Write {
     SetLocks(u8),
     /// A [`fifo_ctl`] opcode.
     FifoCtl(u8),
+    /// Reset the latency statistics. Any value does it; there is nothing
+    /// else the register could be asked to do.
+    ResetLatency,
     /// Set the LCD backlight, linear 0-255.
     SetBlLcd(u8),
     /// Set the keyboard backlight, linear 0-255.
@@ -792,6 +916,7 @@ pub fn write(reg_byte: u8, data: &[u8]) -> Option<Write> {
         },
 
         Reg::FifoCtl => data.first().copied().map(Write::FifoCtl),
+        Reg::Latency => data.first().map(|_| Write::ResetLatency),
         Reg::BlLcd => data.first().copied().map(Write::SetBlLcd),
         Reg::BlKey => data.first().copied().map(Write::SetBlKey),
         Reg::Led => data.first().copied().map(Write::SetLed),

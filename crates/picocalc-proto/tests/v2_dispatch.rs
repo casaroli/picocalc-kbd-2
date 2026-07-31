@@ -337,3 +337,52 @@ fn max_reply_covers_every_implemented_register() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Latency
+// ---------------------------------------------------------------------------
+
+/// The firmware is the only thing that can see both ends of the key-to-host
+/// interval, so this register is how the number gets out. It found a real
+/// defect the first time it was read: a mean of 5.5ms against a floor of
+/// 583us, which was events falling through to a background poll.
+#[test]
+fn latency_round_trips() {
+    let l = Latency {
+        last_us: 683,
+        min_us: 578,
+        max_us: 947,
+        count: 179,
+        sum_us: 124_328,
+    };
+
+    assert_eq!(Latency::decode(&l.encode()), l);
+    assert_eq!(l.encode().len(), latency::LEN);
+    assert_eq!(l.mean_us(), Some(694));
+}
+
+/// The empty state has to be distinguishable from a fast host, which is why
+/// `min` starts at the top of the range rather than at zero.
+#[test]
+fn an_unmeasured_latency_says_so() {
+    let l = Latency::default();
+
+    assert_eq!(l, Latency::EMPTY);
+    assert_eq!(l.min_us, latency::NO_MIN);
+    assert_eq!(l.mean_us(), None);
+}
+
+#[test]
+fn latency_reads_from_the_snapshot_and_any_write_resets_it() {
+    let mut s = snap();
+    s.latency = Latency {
+        last_us: 0x0201,
+        ..Latency::EMPTY
+    };
+
+    let r = read(Reg::Latency as u8, &s).unwrap();
+    assert_eq!(&r.as_bytes()[..2], &[0x01, 0x02]);
+
+    assert_eq!(write(Reg::Latency as u8, &[0]), Some(Write::ResetLatency));
+    assert_eq!(write(Reg::Latency as u8, &[0xff]), Some(Write::ResetLatency));
+}

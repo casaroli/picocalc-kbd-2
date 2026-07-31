@@ -217,6 +217,10 @@ async fn main(spawner: Spawner) {
 
     shared::CAPS.store(shared::caps_bits(), core::sync::atomic::Ordering::Relaxed);
 
+    /* Start the cycle counter before anything can want to read it. */
+
+    shared::latency::init();
+
     irq_line::init();
     i2c1::init();
 
