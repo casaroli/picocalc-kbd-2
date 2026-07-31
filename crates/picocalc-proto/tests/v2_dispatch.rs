@@ -73,7 +73,6 @@ fn an_unknown_register_nacks() {
 fn an_unimplemented_register_nacks() {
     let s = snap();
     for reg in [
-        Reg::Audio,
         Reg::PowerCtl,
         Reg::PowerState,
         Reg::Scratch,
@@ -385,4 +384,51 @@ fn latency_reads_from_the_snapshot_and_any_write_resets_it() {
 
     assert_eq!(write(Reg::Latency as u8, &[0]), Some(Write::ResetLatency));
     assert_eq!(write(Reg::Latency as u8, &[0xff]), Some(Write::ResetLatency));
+}
+
+// ---------------------------------------------------------------------------
+// Audio
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_audio_status_byte_composes_and_decomposes() {
+    let v = audio::status(audio::MODE_AUTO, true, false);
+
+    assert_ne!(v & audio::AMP_ON, 0);
+    assert_eq!(v & audio::HP_PRESENT, 0);
+    assert_eq!(audio::mode_of(v), audio::MODE_AUTO);
+
+    let v = audio::status(audio::MODE_OFF, false, true);
+    assert_eq!(v & audio::AMP_ON, 0);
+    assert_ne!(v & audio::HP_PRESENT, 0);
+    assert_eq!(audio::mode_of(v), audio::MODE_OFF);
+}
+
+/// The mode field is two bits, so it must not bleed into the status bits when
+/// a host writes something out of range.
+#[test]
+fn an_out_of_range_audio_mode_cannot_corrupt_the_status_bits() {
+    let v = audio::status(0xff, false, false);
+    assert_eq!(v & (audio::AMP_ON | audio::HP_PRESENT), 0);
+    assert!(!audio::known(audio::mode_of(0xff) + 1));
+}
+
+#[test]
+fn every_named_audio_mode_is_known() {
+    for m in [audio::MODE_OFF, audio::MODE_ON, audio::MODE_AUTO] {
+        assert!(audio::known(m), "{m} should be known");
+    }
+    assert!(!audio::known(3));
+}
+
+#[test]
+fn audio_reads_from_the_snapshot_and_writes_decode() {
+    let mut s = snap();
+    s.audio = audio::status(audio::MODE_AUTO, true, true);
+
+    assert_eq!(read(Reg::Audio as u8, &s).unwrap().as_bytes(), &[s.audio]);
+    assert_eq!(
+        write(Reg::Audio as u8, &[audio::MODE_AUTO]),
+        Some(Write::SetAudio(audio::MODE_AUTO))
+    );
 }

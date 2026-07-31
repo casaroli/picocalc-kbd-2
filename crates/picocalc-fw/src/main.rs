@@ -165,18 +165,37 @@ async fn main(spawner: Spawner) {
         let pico_en = Output::new(p.PA13, Level::High, Speed::Low);
         core::mem::forget(pico_en);
 
-        /* PA_EN enables the speaker amplifiers.  Held low until the headphone
-         * detect and PMU work lands, so nothing pops on boot.
-         */
-
-        let pa_en = Output::new(p.PA14, Level::Low, Speed::Low);
-        core::mem::forget(pa_en);
     }
 
     /* Indicator LED, active low. */
 
     let led = Output::new(p.PC13, Level::Low, Speed::Low);
     core::mem::forget(led);
+
+    /* Audio: the amplifier enable and the headphone detect.
+     *
+     * PA_EN starts low, and stays low until a host asks for otherwise.
+     * Enabling an amplifier makes a noise -- the rail steps and the coil moves
+     * -- and doing that on every boot is not firmware's decision to take on
+     * behalf of someone who may be in a quiet room.
+     *
+     * HP_DET needs no internal pull: R507 is a 100k pull-up to ALDO4 and the
+     * jack's detect contact pulls it down, so low means inserted.
+     */
+
+    #[cfg(not(feature = "dev-swd"))]
+    let audio = scan::Audio::new(
+        Some(Output::new(p.PA14, Level::Low, Speed::Low)),
+        Some(Input::new(p.PC12, Pull::None)),
+    );
+
+    /* PA14 is SWCLK here and belongs to the debugger, whose pull-down holds
+     * the amplifiers off regardless.  Sensing a jack we could not act on would
+     * be worse than reporting nothing, so neither pin is taken.
+     */
+
+    #[cfg(feature = "dev-swd")]
+    let audio = scan::Audio::new(None, None);
 
     // --- I2C1: the link to the Pico ------------------------------------
     //
@@ -348,7 +367,7 @@ async fn main(spawner: Spawner) {
 
     // --- Go ------------------------------------------------------------
 
-    if let Ok(t) = scan::scan_task(scanner, lcd_pwm, kbd_pwm) {
+    if let Ok(t) = scan::scan_task(scanner, lcd_pwm, kbd_pwm, audio) {
         spawner.spawn(t);
     }
 

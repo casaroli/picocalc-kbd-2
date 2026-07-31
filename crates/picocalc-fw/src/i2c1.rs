@@ -694,6 +694,7 @@ fn apply_v2_write(c: &mut Ctx) {
         v2::Write::SetBlLcd(v) => shared::request(&shared::REQ_BL_LCD, v),
         v2::Write::SetBlKey(v) => shared::request(&shared::REQ_BL_KEY, v),
         v2::Write::SetLed(v) => shared::request(&shared::REQ_LED, v),
+        v2::Write::SetAudio(v) => shared::request(&shared::REQ_AUDIO, v),
 
         v2::Write::ProtoCtl(op) => {
             set_legacy_enabled(op == v2::proto_ctl::ENABLE_LEGACY)

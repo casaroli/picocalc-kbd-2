@@ -1,6 +1,6 @@
 //! Matrix scanning, debounce, and the backlight timers.
 
-use embassy_stm32::gpio::{Flex, Input, Pull, Speed};
+use embassy_stm32::gpio::{Flex, Input, Output, Pull, Speed};
 use embassy_stm32::timer::simple_pwm::SimplePwm;
 use embassy_stm32::peripherals::{TIM1, TIM3};
 use embassy_time::{Duration, Instant, Ticker};
@@ -162,6 +162,7 @@ pub async fn scan_task(
     mut scanner: Scanner,
     mut lcd_pwm: SimplePwm<'static, TIM1>,
     mut kbd_pwm: SimplePwm<'static, TIM3>,
+    mut audio: Audio,
 ) -> ! {
     let mut ticker = Ticker::every(Duration::from_millis(SCAN_MS));
     let mut raw = [false; NUM_KEYS];
@@ -176,6 +177,7 @@ pub async fn scan_task(
     let mut bl_lcd = legacy::LCD_BACKLIGHT_STEP as u8 * 2;
     let mut bl_key = 0u8;
     let mut led = 0u8;
+    let mut audio_mode = v2::audio::MODE_OFF;
 
     /* When the PMU denylist was last armed, if it is armed. The arming itself
      * happens in the I2C interrupt and takes effect there and then; only the
@@ -220,6 +222,31 @@ pub async fn scan_task(
         if let Some(v) = shared::take_request(&shared::REQ_LOCKS) {
             keyboard.set_locks(v & v2::locks::CAPS != 0, v & v2::locks::NUM != 0);
         }
+        if let Some(v) = shared::take_request(&shared::REQ_AUDIO) {
+            if v2::audio::known(v) {
+                audio_mode = v;
+            }
+            else {
+                shared::set_flags(v2::irq::ERROR);
+            }
+        }
+
+        /* Sense the jack and drive the amplifiers.
+         *
+         * Done every pass rather than on an interrupt: the detect contact is
+         * a mechanical switch on the socket, so it bounces like any other, and
+         * the scan loop already debounces at exactly the right rate. There is
+         * nothing to be gained from hearing about a jack 8ms sooner.
+         */
+
+        let hp = audio.headphones();
+
+        if hp != audio.was_present {
+            audio.was_present = hp;
+            shared::set_flags(v2::irq::HP_CHANGED);
+        }
+
+        let amp_on = audio.apply(audio_mode, hp);
 
         /* Expire the PMU unlock. Re-arming restarts the window rather than
          * extending the old one, which is what a host holding the guard open
@@ -303,6 +330,8 @@ pub async fn scan_task(
             bl_lcd,
             bl_key,
             led,
+            audio: v2::audio::status(audio_mode, amp_on, hp),
+            hp_present: hp,
         });
 
         if pushed {
@@ -317,4 +346,67 @@ fn apply_lcd(pwm: &mut SimplePwm<'static, TIM1>, value: u8) {
 
 fn apply_kbd(pwm: &mut SimplePwm<'static, TIM3>, value: u8) {
     pwm.ch3().set_duty_cycle_fraction(value as u32, 255);
+}
+
+/// The amplifier enable and the headphone detect.
+///
+/// Both are absent from a `dev-swd` build: `PA_EN` is SWCLK, and giving it to
+/// the debugger means the amplifiers are held off by that pin's pull-down for
+/// the life of the program.  Sensing the jack would still work, but reporting
+/// a jack while being unable to act on it is worse than saying nothing, so the
+/// whole thing is `None` and `caps::AUDIO` is clear.
+pub struct Audio {
+    pa_en: Option<Output<'static>>,
+    hp_det: Option<Input<'static>>,
+    /// Previous jack state, for edge reporting.
+    pub was_present: bool,
+}
+
+impl Audio {
+    /// Claim the pins, or declare there are none.
+    pub fn new(
+        pa_en: Option<Output<'static>>,
+        hp_det: Option<Input<'static>>,
+    ) -> Self {
+        Self {
+            pa_en,
+            hp_det,
+            was_present: false,
+        }
+    }
+
+    /// True if something is in the socket.
+    ///
+    /// `HP_DET` sits under a 100k pull-up to ALDO4 with the jack's detect
+    /// contact pulling it down, so **low means inserted**.  With no pin to
+    /// read, report nothing inserted: that is the state in which the speakers
+    /// are the right output, which is the useful default for a board whose
+    /// jack cannot be sensed.
+    pub fn headphones(&self) -> bool {
+        match &self.hp_det {
+            Some(pin) => pin.is_low(),
+            None => false,
+        }
+    }
+
+    /// Drive `PA_EN` for a mode, and report what it ended up as.
+    pub fn apply(&mut self, mode: u8, hp: bool) -> bool {
+        let want = match mode {
+            v2::audio::MODE_ON => true,
+            v2::audio::MODE_AUTO => !hp,
+            _ => false,
+        };
+
+        match &mut self.pa_en {
+            Some(pin) => {
+                pin.set_level(want.into());
+                want
+            }
+
+            /* No pin, so no claim.  Reporting the requested state here would
+             * tell a host the amplifiers are on while nothing drives them.
+             */
+            None => false,
+        }
+    }
 }

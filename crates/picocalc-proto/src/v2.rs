@@ -177,6 +177,9 @@ pub mod caps {
     pub const PANIC_INFO: u32 = 1 << 14;
     /// [`Reg::Latency`] answers with real measurements.
     pub const LATENCY_STATS: u32 = 1 << 15;
+    /// [`Reg::Audio`] works: the amplifiers can be switched and the headphone
+    /// jack is sensed.
+    pub const AUDIO: u32 = 1 << 16;
 }
 
 /// Interrupt flags, [`Reg::IrqFlags`], u16.
@@ -432,6 +435,71 @@ pub mod locks {
     pub const NUM: u8 = 1 << 1;
 }
 
+/// Amplifier and headphone jack, [`Reg::Audio`].
+///
+/// # Why the co-processor owns this at all
+///
+/// The sound itself is the host's: two PWM pins on the Pico drive a buffer, an
+/// RC filter and then the jack. But the amplifier enable and the jack's detect
+/// contact are both wired to the co-processor, so the host can generate a
+/// waveform and still not be heard, and cannot tell whether anything is
+/// plugged in. That is what this register is for.
+///
+/// # The default is off, deliberately
+///
+/// Enabling an amplifier makes a noise -- the supply steps and the speaker
+/// coil moves. Doing that at every boot, on a device whose owner may be in a
+/// quiet room, is a decision for whoever is driving the audio rather than for
+/// firmware that has no idea whether anything is about to be played. So the
+/// amplifiers come up off and a host asks for [`audio::MODE_AUTO`] when it is
+/// ready to make sound.
+pub mod audio {
+    /// Amplifiers off, whatever is plugged in. The boot state.
+    pub const MODE_OFF: u8 = 0;
+    /// Amplifiers on, whatever is plugged in.
+    ///
+    /// Driving the speakers with headphones inserted is not possible on this
+    /// board -- the jack switch disconnects them mechanically -- so this is
+    /// not dangerous, merely pointless in that case. It exists because a host
+    /// testing the amplifier path should not have to unplug anything.
+    pub const MODE_ON: u8 = 1;
+    /// Amplifiers follow the jack: on when nothing is inserted, off when
+    /// something is. What a user expects, and what the stock firmware does.
+    pub const MODE_AUTO: u8 = 2;
+
+    /// Read: the amplifier enable is currently asserted.
+    pub const AMP_ON: u8 = 1 << 0;
+    /// Read: something is in the headphone socket.
+    pub const HP_PRESENT: u8 = 1 << 1;
+    /// Read: the mode, in bits 3:2.
+    pub const MODE_SHIFT: u8 = 2;
+    /// Mask of the mode field once shifted down.
+    pub const MODE_MASK: u8 = 0x03;
+
+    /// Compose the byte the register reports.
+    pub const fn status(mode: u8, amp_on: bool, hp: bool) -> u8 {
+        let mut v = (mode & MODE_MASK) << MODE_SHIFT;
+
+        if amp_on {
+            v |= AMP_ON;
+        }
+        if hp {
+            v |= HP_PRESENT;
+        }
+        v
+    }
+
+    /// The mode a status byte reports.
+    pub const fn mode_of(status: u8) -> u8 {
+        (status >> MODE_SHIFT) & MODE_MASK
+    }
+
+    /// True if `mode` is one this firmware implements.
+    pub const fn known(mode: u8) -> bool {
+        matches!(mode, MODE_OFF | MODE_ON | MODE_AUTO)
+    }
+}
+
 /// Key-to-host latency, [`Reg::Latency`].
 ///
 /// # What is actually being measured
@@ -664,6 +732,8 @@ pub struct Snapshot {
     pub diag: [u8; DIAG_LEN],
     /// Key-to-host latency statistics. See [`Latency`].
     pub latency: Latency,
+    /// Amplifier and jack status. See [`audio`].
+    pub audio: u8,
     /// Cached PMU state, refreshed by the PMU task rather than read on demand.
     pub pmu: pmu::Summary,
     /// Outcome of the most recent mailbox transfer.
@@ -802,6 +872,8 @@ pub fn read(reg_byte: u8, snap: &Snapshot) -> Option<Reply> {
         Reg::BlKey => Reply::one(snap.bl_key),
         Reg::Led => Reply::one(snap.led),
 
+        Reg::Audio => Reply::one(snap.audio),
+
         Reg::PmuSummary => Reply::new(&snap.pmu.encode()),
         Reg::PmuCtl => Reply::new(&snap.pmu_ctl),
         Reg::PmuXferResult => Reply::new(&snap.pmu_xfer.encode()),
@@ -809,8 +881,7 @@ pub fn read(reg_byte: u8, snap: &Snapshot) -> Option<Reply> {
         /* Not implemented yet. The matching capability bits are clear, so a
          * host that respects them never asks.
          */
-        Reg::Audio
-        | Reg::PowerCtl
+        Reg::PowerCtl
         | Reg::PowerState
         | Reg::Scratch
         | Reg::Rtc
@@ -854,6 +925,8 @@ pub enum Write {
     SetBlKey(u8),
     /// Set the indicator LED mode.
     SetLed(u8),
+    /// Set the amplifier mode, see [`audio`].
+    SetAudio(u8),
     /// A [`proto_ctl`] opcode.
     ProtoCtl(u8),
     /// A [`pmu::ctl_op`] opcode and its argument.
@@ -920,6 +993,7 @@ pub fn write(reg_byte: u8, data: &[u8]) -> Option<Write> {
         Reg::BlLcd => data.first().copied().map(Write::SetBlLcd),
         Reg::BlKey => data.first().copied().map(Write::SetBlKey),
         Reg::Led => data.first().copied().map(Write::SetLed),
+        Reg::Audio => data.first().copied().map(Write::SetAudio),
         Reg::ProtoCtl => data.first().copied().map(Write::ProtoCtl),
 
         Reg::PmuCtl => match data {

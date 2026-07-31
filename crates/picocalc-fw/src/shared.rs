@@ -70,6 +70,17 @@ pub static CAPS: AtomicU32 = AtomicU32::new(0);
 /// Kept honest deliberately: the whole point of the probe is that a host can
 /// trust it. Bits for things that are not built yet stay clear, and the
 /// registers behind them refuse to answer -- see [`v2::read`].
+/// Whether the audio capability can honestly be claimed.
+///
+/// PA14 is SWCLK as well as `PA_EN`, and a `dev-swd` build leaves it to the
+/// debugger -- where SWCLK's pull-down holds the amplifiers off for good. The
+/// jack can still be sensed, but nothing can be switched, so the bit stays
+/// clear rather than promising half of it.
+#[cfg(not(feature = "dev-swd"))]
+const AUDIO_CAP: u32 = v2::caps::AUDIO;
+#[cfg(feature = "dev-swd")]
+const AUDIO_CAP: u32 = 0;
+
 pub const fn caps_bits() -> u32 {
     let base = v2::caps::LEGACY_1F_PRESENT
         | v2::caps::BURST_EVENTS
@@ -78,7 +89,8 @@ pub const fn caps_bits() -> u32 {
         | v2::caps::BL_LINEAR
         | v2::caps::PMU_SUMMARY
         | v2::caps::PMU_MAILBOX
-        | v2::caps::LATENCY_STATS;
+        | v2::caps::LATENCY_STATS
+        | AUDIO_CAP;
 
     /* PA13 is left as SWDIO in a dev-swd build, so PICO_EN is not ours to
      * drive and saying otherwise would be a lie a host could act on.
@@ -117,6 +129,10 @@ pub struct Published {
     pub bl_key: u8,
     /// Indicator LED mode.
     pub led: u8,
+    /// Amplifier and jack status, see [`v2::audio`].
+    pub audio: u8,
+    /// Something is in the headphone socket.
+    pub hp_present: bool,
 }
 
 impl Published {
@@ -130,6 +146,8 @@ impl Published {
             bl_lcd: legacy::LCD_BACKLIGHT_STEP as u8 * 2,
             bl_key: 0,
             led: 0,
+            audio: v2::audio::status(v2::audio::MODE_OFF, false, false),
+            hp_present: false,
         }
     }
 }
@@ -167,6 +185,8 @@ pub static REQ_BL_KEY: AtomicU16 = AtomicU16::new(NO_REQUEST);
 pub static REQ_LED: AtomicU16 = AtomicU16::new(NO_REQUEST);
 /// Requested lock state, see [`v2::locks`].
 pub static REQ_LOCKS: AtomicU16 = AtomicU16::new(NO_REQUEST);
+/// Requested amplifier mode, see [`v2::audio`].
+pub static REQ_AUDIO: AtomicU16 = AtomicU16::new(NO_REQUEST);
 
 /// Record a request. ISR side.
 pub fn request(cell: &AtomicU16, value: u8) {
@@ -548,10 +568,7 @@ pub fn v2_snapshot() -> v2::Snapshot {
         charging: pm.has(proto_pmu::flags::CHARGING),
         vbus: pm.has(proto_pmu::flags::VBUS_PRESENT),
         low_batt: pm.has(proto_pmu::flags::LOW_BATT),
-        /* No headphone detect yet; PA_EN is held low and nothing reads the
-         * jack.
-         */
-        hp_present: false,
+        hp_present: p.hp_present,
         matrix: p.matrix,
         js_bits: p.js_bits,
         bl_lcd: p.bl_lcd,
@@ -559,6 +576,7 @@ pub fn v2_snapshot() -> v2::Snapshot {
         led: p.led,
         diag: diag::encode(),
         latency: latency::stats(),
+        audio: p.audio,
         pmu: pm,
         pmu_xfer: pmu::result(),
         pmu_ctl: pmu::ctl_state(),
