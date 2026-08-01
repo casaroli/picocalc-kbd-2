@@ -691,6 +691,23 @@ fn apply_v2_write(c: &mut Ctx) {
             _ => shared::set_flags(v2::irq::ERROR),
         },
 
+        /* Injected exactly as the scan task pushes a real one, including the
+         * latency arm and the attention-line update, so that what the host
+         * sees is the path it will see in the field rather than a shortcut
+         * that happens to deliver the same two bytes.
+         *
+         * push() rather than push_force(): a synthetic event has no business
+         * evicting a real keystroke.
+         */
+        v2::Write::KeyInject(ev) => {
+            if RING.len() == 0 {
+                shared::latency::arm();
+            }
+
+            RING.push(ev);
+            crate::irq_line::update();
+        }
+
         v2::Write::SetBlLcd(v) => shared::request(&shared::REQ_BL_LCD, v),
         v2::Write::SetBlKey(v) => shared::request(&shared::REQ_BL_KEY, v),
         v2::Write::SetLed(v) => shared::request(&shared::REQ_LED, v),

@@ -8,6 +8,7 @@
 //! Refusal is a dispatch-level verdict, not a wire-level NACK -- see
 //! [`picocalc_proto::v2::read`] for why the transport cannot express one.
 
+use picocalc_proto::event::{KeyEvent, KeyState};
 use picocalc_proto::v2::*;
 
 fn snap() -> Snapshot {
@@ -61,7 +62,7 @@ fn caps_is_little_endian_and_comes_from_the_snapshot() {
 #[test]
 fn an_unknown_register_nacks() {
     let s = snap();
-    for reg in [0x0Cu8, 0x14, 0x50, 0x7D] {
+    for reg in [0x0Du8, 0x14, 0x50, 0x7D] {
         assert!(Reg::from_u8(reg).is_none(), "{reg:#04x} should not decode");
         assert!(read(reg, &s).is_none(), "{reg:#04x} should NACK");
     }
@@ -89,7 +90,7 @@ fn an_unimplemented_register_nacks() {
 #[test]
 fn the_write_only_registers_nack_reads() {
     let s = snap();
-    for reg in [Reg::ProtoCtl, Reg::PmuXfer, Reg::Unlock] {
+    for reg in [Reg::ProtoCtl, Reg::PmuXfer, Reg::Unlock, Reg::KeyInject] {
         assert!(read(reg as u8, &s).is_none(), "{reg:?} should NACK");
     }
 }
@@ -464,4 +465,36 @@ fn the_bootloader_opcode_decodes_with_and_without_an_argument() {
 #[test]
 fn power_ctl_still_refuses_to_be_read() {
     assert!(read(Reg::PowerCtl as u8, &snap()).is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Key injection
+// ---------------------------------------------------------------------------
+
+#[test]
+fn key_inject_decodes_a_press_and_a_release() {
+    assert_eq!(
+        write(Reg::KeyInject as u8, &[KeyState::Pressed as u8, 0xB5]),
+        Some(Write::KeyInject(KeyEvent::new(KeyState::Pressed, 0xB5)))
+    );
+
+    assert_eq!(
+        write(Reg::KeyInject as u8, &[KeyState::Released as u8, 0xB5]),
+        Some(Write::KeyInject(KeyEvent::new(KeyState::Released, 0xB5)))
+    );
+}
+
+/// Zero is the legacy "FIFO empty" sentinel, so an injected Idle event would
+/// read as the end of the queue and hide everything behind it.
+#[test]
+fn key_inject_refuses_idle() {
+    assert_eq!(write(Reg::KeyInject as u8, &[KeyState::Idle as u8, 0x41]), None);
+}
+
+#[test]
+fn key_inject_refuses_a_bad_state_or_a_short_write() {
+    assert_eq!(write(Reg::KeyInject as u8, &[4, 0x41]), None);
+    assert_eq!(write(Reg::KeyInject as u8, &[0xFF, 0x41]), None);
+    assert_eq!(write(Reg::KeyInject as u8, &[KeyState::Pressed as u8]), None);
+    assert_eq!(write(Reg::KeyInject as u8, &[]), None);
 }

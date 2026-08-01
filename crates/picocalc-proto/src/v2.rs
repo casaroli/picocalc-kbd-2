@@ -54,6 +54,13 @@ pub enum Reg {
     ModLock = 0x0A,
     /// FIFO control, 1 byte: `0x01` flush, `0x02` clear overflow.
     FifoCtl = 0x0B,
+    /// Push a synthetic key event into the FIFO, 2 bytes: `state, code`.
+    /// Write-only. See [`caps::KEY_INJECT`].
+    ///
+    /// The event is indistinguishable from a real one once it is in the ring,
+    /// which is the point: it lets a host exercise its keyboard path with no
+    /// finger on the keyboard.
+    KeyInject = 0x0C,
     /// Key-to-host latency statistics, [`latency::LEN`] bytes. See
     /// [`latency`]. Any write resets them.
     Latency = 0x0E,
@@ -114,6 +121,7 @@ impl Reg {
             0x09 => Some(Self::KeyState),
             0x0A => Some(Self::ModLock),
             0x0B => Some(Self::FifoCtl),
+            0x0C => Some(Self::KeyInject),
             0x0E => Some(Self::Latency),
             0x0F => Some(Self::Diag),
             0x10 => Some(Self::BlLcd),
@@ -186,6 +194,9 @@ pub mod caps {
     /// [`Reg::Audio`] works: the amplifiers can be switched and the headphone
     /// jack is sensed.
     pub const AUDIO: u32 = 1 << 16;
+    /// [`Reg::KeyInject`] is honoured: a host can push a synthetic key event
+    /// into the FIFO and exercise its keyboard path without a keypress.
+    pub const KEY_INJECT: u32 = 1 << 18;
 }
 
 /// Interrupt flags, [`Reg::IrqFlags`], u16.
@@ -912,7 +923,7 @@ pub fn read(reg_byte: u8, snap: &Snapshot) -> Option<Reply> {
          * is currently off, which is not a question worth answering: a host
          * that armed it knows, and one that did not has no use for the answer.
          */
-        Reg::ProtoCtl | Reg::PmuXfer | Reg::Unlock => return None,
+        Reg::ProtoCtl | Reg::PmuXfer | Reg::Unlock | Reg::KeyInject => return None,
     };
 
     Some(r)
@@ -936,6 +947,8 @@ pub enum Write {
     SetLocks(u8),
     /// A [`fifo_ctl`] opcode.
     FifoCtl(u8),
+    /// Push a synthetic key event into the FIFO.
+    KeyInject(KeyEvent),
     /// Reset the latency statistics. Any value does it; there is nothing
     /// else the register could be asked to do.
     ResetLatency,
@@ -1016,6 +1029,18 @@ pub fn write(reg_byte: u8, data: &[u8]) -> Option<Write> {
         },
 
         Reg::FifoCtl => data.first().copied().map(Write::FifoCtl),
+
+        /* Idle is refused rather than enqueued: zero is the legacy "FIFO
+         * empty" sentinel, so an Idle event in the ring would read as the end
+         * of the queue and swallow everything behind it.
+         */
+        Reg::KeyInject => match data {
+            [s, c, ..] => match KeyState::from_u8(*s) {
+                Some(KeyState::Idle) | None => None,
+                Some(state) => Some(Write::KeyInject(KeyEvent::new(state, *c))),
+            },
+            _ => None,
+        },
         Reg::Latency => data.first().map(|_| Write::ResetLatency),
         Reg::BlLcd => data.first().copied().map(Write::SetBlLcd),
         Reg::BlKey => data.first().copied().map(Write::SetBlKey),

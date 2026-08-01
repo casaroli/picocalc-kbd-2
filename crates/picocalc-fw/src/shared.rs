@@ -91,6 +91,7 @@ pub const fn caps_bits() -> u32 {
         | v2::caps::PMU_MAILBOX
         | v2::caps::LATENCY_STATS
         | v2::caps::BOOTLOADER_ENTRY
+        | v2::caps::KEY_INJECT
         | AUDIO_CAP;
 
     /* PA13 is left as SWDIO in a dev-swd build, so PICO_EN is not ours to
