@@ -1,0 +1,65 @@
+picocalc-kbd
+============
+
+Copyright (c) 2026 Marco Casaroli, MIT licensed.  See LICENSE.
+
+This firmware is an independent implementation written in Rust.  No source
+file from any of the projects below is present in this repository.
+
+What it does inherit is the design of the I2C register protocol it speaks:
+the register numbers, the meaning of the configuration and interrupt bits,
+the key-event FIFO and the key codes.  That protocol originates in
+bbq10kbd_i2c_sw, which is MIT licensed, and this repository carries its
+notice for that reason.
+
+
+Origin of the protocol
+----------------------
+
+bbq10kbd_i2c_sw -- firmware for the Solder Party BB Q10 BlackBerry keyboard.
+
+    https://github.com/solderparty/bbq10kbd_i2c_sw
+    (originally https://github.com/arturo182/bbq10kbd_i2c_sw)
+
+The register map at 0x01-0x0A, the configuration and interrupt bit
+definitions, the key-state enum and the joystick key codes are all its
+design.  Its successor for the RP2040, i2c_puppet, is also MIT licensed:
+
+    https://github.com/solderparty/i2c_puppet
+
+MIT License
+
+Copyright (c) 2020 arturo182
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+
+Intermediate work
+-----------------
+
+The protocol reached the PicoCalc through ClockworkPi's keyboard firmware,
+which ported bbq10kbd_i2c_sw from SAMD/ASF to Arduino on the STM32F103 and
+extended the register map:
+
+    https://github.com/clockworkpi/PicoCalc  (Code/picocalc_keyboard/)
+
+That repository carries no licence and no copyright notice of its own.  The
+key matrix layout and the extended registers -- keyboard backlight, battery,
+and the power-off opcode -- follow its arrangement, which is in turn dictated
+by the PicoCalc hardware.

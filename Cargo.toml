@@ -10,8 +10,8 @@ default-members = ["crates/picocalc-proto"]
 
 [workspace.package]
 edition = "2021"
-license = "Apache-2.0"
-repository = "https://github.com/casaroli/picocalc-kbd"
+license = "MIT"
+repository = "https://github.com/casaroli/picocalc-kbd-2"
 
 # Applied to the firmware crate once it exists.  Kept here so the size-gate
 # settings live in one place and cannot drift between crates.
