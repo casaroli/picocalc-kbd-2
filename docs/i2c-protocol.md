@@ -59,7 +59,7 @@ as reading `0x08`.
 | `0x0A` | ModLock | Modifier and lock state, 2 bytes. Writable to force locks. |
 | `0x0B` | FifoCtl | FIFO control, 1 byte: `0x01` flush, `0x02` clear overflow. |
 | `0x0C` | KeyInject | Push a synthetic key event into the FIFO, 2 bytes: `state, code`. Write-only. See `caps::KEY_INJECT`.  The event is indistinguishable from a real one once it is in the ring, which is the point: it lets a host exercise its keyboard path with no finger on the keyboard. |
-| `0x0D` | KeyForce | Hold keys down from the host: up to `FORCE_LEN` key indices, each `FORCE_NONE` for an empty slot, applied to every scan.  Write-only. See `caps::KEY_FORCE`.  Unlike `Reg::KeyInject`, which appends a finished event to the queue, this injects at the matrix and the event is produced by the scanner exactly as a real press would be.  It is therefore the only way to exercise the modifier layer -- Alt+B, the backlight steps -- from a host. |
+| `0x0D` | KeyForce | Hold keys down from the host: up to four (`FORCE_LEN`) key indices, each `0xFF` (`FORCE_NONE`) for an empty slot, applied to every scan.  Write-only. See `caps::KEY_FORCE`.  Unlike `Reg::KeyInject`, which appends a finished event to the queue, this injects at the matrix and the event is produced by the scanner exactly as a real press would be.  It is therefore the only way to exercise the modifier layer -- Alt+B, the backlight steps -- from a host. |
 | `0x0E` | Latency | Key-to-host latency statistics, `latency::LEN` bytes. See `latency`. Any write resets them. |
 | `0x0F` | Diag | Diagnostic counters, `DIAG_LEN` bytes. See `diag`. |
 | `0x10` | BlLcd | LCD backlight, linear 0-255. **0 is truly off**, unlike legacy. |
@@ -118,4 +118,34 @@ them down until the next write. A short write is padded with `0xFF`, so one
 byte holds a key and two hold a modifier plus a key. Key indices are
 `row * 8 + col` for the matrix and `56 + n` for the buttons; see
 `keymap.md`.
+
+### Driving it
+
+The two-slot form fits a 16-bit write, which is what most host I2C tools
+offer. The value is little-endian, so the low byte is the first slot:
+
+```sh
+# Alt is 56 (0x38), B is 52 (0x34), so Alt+B is 0x34 << 8 | 0x38
+i2c set -b 1 -a 0x1e -r 0x8d -w 16 0x3438     # both held
+i2c set -b 1 -a 0x1e -r 0x8d -w 16 0xffff     # both released
+```
+
+`0x8D` is `0x0D | WRITE_MASK`. Note that `0x0000` is **not** a release: it
+holds key index 0 twice. Releasing is `0xFFFF`.
+
+The backlight registers make the result observable without a display:
+`0x10` and `0x11` move in steps of 16 and 32 as Alt+`.`, Alt+`,` and
+Alt+space are injected.
+
+### Two things that will catch you out
+
+**A held key repeats.** The scanner applies auto-repeat to a forced key
+exactly as it would to a real one, so holding a printable key for longer
+than the repeat threshold produces a stream of characters, not one. The
+combinations the modifier layer consumes -- Alt+`,`, Alt+`.`, Alt+space,
+Alt+`B` -- produce no character, so they are unaffected.
+
+**The action fires on release, not on press.** Whatever latency the host
+has in issuing the second write is latency before the effect, not before
+the key is seen.
 

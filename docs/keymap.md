@@ -78,3 +78,18 @@ Alt+Shift+`,` is `<` -- it does not dim the panel.
 The battery flash is once below 33%, twice below 66%, three times to 100,
 each flash 400ms on and 200ms off. Nothing is shown when no battery is
 connected or the charge is unknown.
+
+D201 **rests lit**: the pin is active low and boots low, in this firmware
+and in the stock one. The flash restores whatever level it found, as the
+stock `flash_one_time()` does with its `restore_status`, so what is
+actually seen is the light going *out* for 200ms between 400ms lit
+intervals -- not a dark LED blinking on.
+
+The flash does not block the scan. The stock firmware sits in a delay loop
+for up to two seconds and drops anything typed during it; here it is a
+state machine advanced one scan tick at a time. A second Alt+B arriving
+while one is running is ignored rather than queued, because holding the key
+repeats the release and either alternative gives an LED that never settles.
+
+A held key auto-repeats, but none of the four combinations above produce a
+character, so they fire once on the release that ends the hold.
