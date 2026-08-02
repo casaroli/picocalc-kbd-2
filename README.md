@@ -29,6 +29,13 @@ at `0x1E` for hosts that want more than the original offers.
 * **Key injection.** A host can push a synthetic key event into the FIFO and
   exercise its whole keyboard path with nothing pressed.
 
+## Documentation
+
+* [`docs/i2c-protocol.md`](docs/i2c-protocol.md) — the register map, the
+  transaction format, and the two injection registers
+* [`docs/keymap.md`](docs/keymap.md) — the matrix, the buttons, and what the
+  Shift and Alt layers do
+
 ## Layout
 
 | | |
