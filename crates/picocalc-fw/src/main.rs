@@ -167,10 +167,12 @@ async fn main(spawner: Spawner) {
 
     }
 
-    /* Indicator LED, active low. */
+    /* Indicator LED, active low.  Owned by the scan task, which flashes the
+     * charge level on it for Alt+B; it was leaked here until that had an
+     * owner to belong to.
+     */
 
-    let led = Output::new(p.PC13, Level::Low, Speed::Low);
-    core::mem::forget(led);
+    let indicator = Output::new(p.PC13, Level::Low, Speed::Low);
 
     /* Audio: the amplifier enable and the headphone detect.
      *
@@ -367,7 +369,7 @@ async fn main(spawner: Spawner) {
 
     // --- Go ------------------------------------------------------------
 
-    if let Ok(t) = scan::scan_task(scanner, lcd_pwm, kbd_pwm, audio) {
+    if let Ok(t) = scan::scan_task(scanner, lcd_pwm, kbd_pwm, audio, indicator) {
         spawner.spawn(t);
     }
 

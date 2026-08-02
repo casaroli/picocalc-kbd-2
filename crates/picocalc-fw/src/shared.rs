@@ -78,6 +78,24 @@ pub static CAPS: AtomicU32 = AtomicU32::new(0);
 /// clear rather than promising half of it.
 #[cfg(not(feature = "dev-swd"))]
 const AUDIO_CAP: u32 = v2::caps::AUDIO;
+
+/// Keys the host is holding down through [`v2::Reg::KeyForce`], packed one
+/// index per byte.  A single word, so the scan task reads the whole set
+/// without a lock and never sees half an update.
+pub static FORCE: AtomicU32 = AtomicU32::new(u32::from_le_bytes(
+    [v2::FORCE_NONE, v2::FORCE_NONE, v2::FORCE_NONE, v2::FORCE_NONE],
+));
+
+/// Store the held-key list.
+pub fn set_force(keys: &[u8; v2::FORCE_LEN]) {
+    FORCE.store(u32::from_le_bytes(*keys), Ordering::Relaxed);
+}
+
+/// True if the host is holding key `idx` down.
+pub fn forced(idx: usize) -> bool {
+    let keys = FORCE.load(Ordering::Relaxed).to_le_bytes();
+    idx <= u8::MAX as usize && keys.contains(&(idx as u8))
+}
 #[cfg(feature = "dev-swd")]
 const AUDIO_CAP: u32 = 0;
 
@@ -92,6 +110,7 @@ pub const fn caps_bits() -> u32 {
         | v2::caps::LATENCY_STATS
         | v2::caps::BOOTLOADER_ENTRY
         | v2::caps::KEY_INJECT
+        | v2::caps::KEY_FORCE
         | AUDIO_CAP;
 
     /* PA13 is left as SWDIO in a dev-swd build, so PICO_EN is not ours to

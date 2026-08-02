@@ -1,6 +1,6 @@
 //! Matrix scanning, debounce, and the backlight timers.
 
-use embassy_stm32::gpio::{Flex, Input, Output, Pull, Speed};
+use embassy_stm32::gpio::{Flex, Input, Level, Output, Pull, Speed};
 use embassy_stm32::timer::simple_pwm::SimplePwm;
 use embassy_stm32::peripherals::{TIM1, TIM3};
 use embassy_time::{Duration, Instant, Ticker};
@@ -15,6 +15,89 @@ use crate::irq_line;
 /// Scan period.  The stock firmware polls at 16ms; there is no reason to be
 /// that slow, and halving it halves worst-case key latency.
 const SCAN_MS: u64 = 8;
+
+/// Indicator-LED flash timing, matching the stock firmware's
+/// `flash_one_time()`: on for 400ms, off for 200ms, repeated.
+const FLASH_ON_MS: u32 = 400;
+const FLASH_OFF_MS: u32 = 200;
+
+/// The battery indication, as a state machine rather than a delay loop.
+///
+/// The stock firmware blocks inside `flash_one_time()` for up to two seconds.
+/// This task cannot: it is the only thing scanning the matrix, and stopping it
+/// would drop every keystroke made while the LED is blinking.  So the flashes
+/// are advanced one tick at a time and the scan keeps running underneath.
+///
+/// `resting` is the level the LED had when the flash started, restored at the
+/// end.  The stock firmware does the same with its `restore_status`, and it
+/// matters because nothing else owns this pin: whatever it was showing before
+/// is what it must show after.
+struct Flash {
+    /// Half-cycles left.  Even means the LED is currently on, since the
+    /// count runs down to zero and each flash is on-then-off.
+    left: u8,
+    /// When the current half-cycle ends, in the loop's millisecond clock.
+    until: u32,
+    /// Level to restore when the last half-cycle ends.
+    resting: bool,
+}
+
+impl Flash {
+    /// The number of flashes the stock firmware would show for `percent`:
+    /// one below 33, two below 66, three to 100.  `None` when there is
+    /// nothing to say -- no battery, or a percentage the PMU has not read.
+    fn count(summary: &pmu::Summary) -> Option<u8> {
+        if summary.flags & pmu::flags::BATT_PRESENT == 0
+            || summary.percent == pmu::PERCENT_UNKNOWN
+        {
+            return None;
+        }
+
+        match summary.percent {
+            0 => None,
+            1..=32 => Some(1),
+            33..=65 => Some(2),
+            _ => Some(3),
+        }
+    }
+
+    fn start(count: u8, resting: bool, now: u32) -> Self {
+        Self {
+            left: count * 2,
+            until: now.wrapping_add(FLASH_ON_MS),
+            resting,
+        }
+    }
+
+    /// Advance to `now`.  Returns the level the LED should be at, and whether
+    /// the animation is finished.
+    fn poll(&mut self, now: u32) -> (bool, bool) {
+        while self.left > 0 && now.wrapping_sub(self.until) < i32::MAX as u32 {
+            self.left -= 1;
+            if self.left > 0 {
+                /* `left` counts half-cycles down to zero, so an even value is
+                 * an on phase and an odd one the off phase that follows it.
+                 */
+
+                let ms = if self.left % 2 == 0 {
+                    FLASH_ON_MS
+                }
+                else {
+                    FLASH_OFF_MS
+                };
+
+                self.until = now.wrapping_add(ms);
+            }
+        }
+
+        if self.left == 0 {
+            (self.resting, true)
+        }
+        else {
+            (self.left % 2 == 0, false)
+        }
+    }
+}
 
 /// Consecutive agreeing scans required before a change is accepted.
 ///
@@ -163,6 +246,7 @@ pub async fn scan_task(
     mut lcd_pwm: SimplePwm<'static, TIM1>,
     mut kbd_pwm: SimplePwm<'static, TIM3>,
     mut audio: Audio,
+    mut indicator: Output<'static>,
 ) -> ! {
     let mut ticker = Ticker::every(Duration::from_millis(SCAN_MS));
     let mut raw = [false; NUM_KEYS];
@@ -186,6 +270,10 @@ pub async fn scan_task(
 
     let mut unlocked_at: Option<u32> = None;
 
+    /* The battery flash, while one is running.  See `Flash`. */
+
+    let mut flash: Option<Flash> = None;
+
     /* Apply the boot defaults so the panel is lit before anything talks to
      * us.  The stock firmware does the same in setup().
      */
@@ -197,6 +285,17 @@ pub async fn scan_task(
         ticker.next().await;
 
         scanner.raw(&mut raw, &mut matrix);
+
+        /* Keys the host is holding through Reg::KeyForce.  OR'd in before
+         * the debounce so a forced key is indistinguishable downstream from
+         * a real one, which is the point: it exercises the modifier layer
+         * and the actions behind it, not just the event queue.
+         */
+
+        for (idx, r) in raw.iter_mut().enumerate() {
+            *r |= shared::forced(idx);
+        }
+
         scanner.debounce(&raw);
 
         let now = Instant::now().as_millis() as u32;
@@ -284,6 +383,7 @@ pub async fn scan_task(
         let mut lcd_step = 0i32;
         let mut kbd_step = 0i32;
         let mut pushed = false;
+        let mut show_battery = false;
 
         keyboard.process(now, &stable, &mut |action| match action {
             Action::Key(ev) => {
@@ -307,13 +407,7 @@ pub async fn scan_task(
             }
             Action::LcdBacklight(d) => lcd_step += d,
             Action::KbdBacklight(d) => kbd_step += d,
-            /* The percentage exists now -- shared::pmu::summary() has it -- but
-             * flashing D201 one to three times is a two-second animation, and
-             * PC13 belongs to nobody: main() leaks the Output so the pin holds
-             * its state past the end of main. Giving the LED an owner is the
-             * backlight-and-battery milestone's job, not this one's.
-             */
-            Action::ShowBattery => {}
+            Action::ShowBattery => show_battery = true,
             Action::LockChanged { .. } => shared::set_flags(v2::irq::LOCK_CHANGED),
         });
 
@@ -325,6 +419,38 @@ pub async fn scan_task(
         if kbd_step != 0 {
             bl_key = legacy::step_kbd_backlight(bl_key, kbd_step);
             apply_kbd(&mut kbd_pwm, bl_key);
+        }
+
+        /* Alt+B: flash the charge level on D201, one to three times.
+         *
+         * A request while a flash is already running is ignored rather than
+         * queued or restarted.  Holding the key repeats the release event,
+         * and either alternative would turn that into an LED that never
+         * settles.
+         */
+
+        if show_battery && flash.is_none() {
+            if let Some(count) = Flash::count(&shared::pmu::summary()) {
+                flash = Some(Flash::start(count, indicator.is_set_high(), now));
+            }
+        }
+
+        if let Some(f) = flash.as_mut() {
+            let (level, done) = f.poll(now);
+
+            /* Active low: the LED is on when the pin is low. */
+
+            indicator.set_level(if level { Level::Low } else { Level::High });
+
+            if done {
+                indicator.set_level(if f.resting {
+                    Level::High
+                }
+                else {
+                    Level::Low
+                });
+                flash = None;
+            }
         }
 
         /* One short critical section, spanning a struct copy and nothing

@@ -62,7 +62,7 @@ fn caps_is_little_endian_and_comes_from_the_snapshot() {
 #[test]
 fn an_unknown_register_nacks() {
     let s = snap();
-    for reg in [0x0Du8, 0x14, 0x50, 0x7D] {
+    for reg in [0x14u8, 0x15, 0x50, 0x7D] {
         assert!(Reg::from_u8(reg).is_none(), "{reg:#04x} should not decode");
         assert!(read(reg, &s).is_none(), "{reg:#04x} should NACK");
     }
@@ -497,4 +497,33 @@ fn key_inject_refuses_a_bad_state_or_a_short_write() {
     assert_eq!(write(Reg::KeyInject as u8, &[0xFF, 0x41]), None);
     assert_eq!(write(Reg::KeyInject as u8, &[KeyState::Pressed as u8]), None);
     assert_eq!(write(Reg::KeyInject as u8, &[]), None);
+}
+
+#[test]
+fn key_force_pads_a_short_write_with_none() {
+    /* Key 0 is a real index, so the padding cannot be zero. */
+
+    assert_eq!(
+        write(Reg::KeyForce as u8, &[0]),
+        Some(Write::KeyForce([0, FORCE_NONE, FORCE_NONE, FORCE_NONE]))
+    );
+
+    assert_eq!(
+        write(Reg::KeyForce as u8, &[56, 52]),
+        Some(Write::KeyForce([56, 52, FORCE_NONE, FORCE_NONE]))
+    );
+}
+
+#[test]
+fn key_force_releases_everything_and_ignores_the_tail() {
+    assert_eq!(
+        write(Reg::KeyForce as u8, &[FORCE_NONE]),
+        Some(Write::KeyForce([FORCE_NONE; FORCE_LEN]))
+    );
+
+    let over = [7u8; FORCE_LEN + 3];
+    assert_eq!(
+        write(Reg::KeyForce as u8, &over),
+        Some(Write::KeyForce([7u8; FORCE_LEN]))
+    );
 }

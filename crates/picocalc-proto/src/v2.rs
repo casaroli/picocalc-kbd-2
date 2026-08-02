@@ -20,6 +20,13 @@ pub const WRITE_MASK: u8 = 0x80;
 /// Value of [`Reg::WhoAmI`]: `"PKB"` then the protocol generation.
 pub const WHO_AM_I: [u8; 4] = [0x50, 0x4B, 0x42, 0x01];
 
+/// How many keys [`Reg::KeyForce`] can hold down at once.  Four is enough
+/// for a modifier, a second modifier and a key, with one spare.
+pub const FORCE_LEN: usize = 4;
+
+/// Value in a [`Reg::KeyForce`] slot meaning "nothing held".
+pub const FORCE_NONE: u8 = 0xFF;
+
 /// Maximum events a single hot read can carry.
 pub const BURST_MAX: usize = 8;
 
@@ -61,6 +68,16 @@ pub enum Reg {
     /// which is the point: it lets a host exercise its keyboard path with no
     /// finger on the keyboard.
     KeyInject = 0x0C,
+    /// Hold keys down from the host: up to [`FORCE_LEN`] key indices, each
+    /// [`FORCE_NONE`] for an empty slot, applied to every scan.  Write-only.
+    /// See [`caps::KEY_FORCE`].
+    ///
+    /// Unlike [`Reg::KeyInject`], which appends a finished event to the
+    /// queue, this injects at the matrix and the event is produced by the
+    /// scanner exactly as a real press would be.  It is therefore the only
+    /// way to exercise the modifier layer -- Alt+B, the backlight steps --
+    /// from a host.
+    KeyForce = 0x0D,
     /// Key-to-host latency statistics, [`latency::LEN`] bytes. See
     /// [`latency`]. Any write resets them.
     Latency = 0x0E,
@@ -122,6 +139,7 @@ impl Reg {
             0x0A => Some(Self::ModLock),
             0x0B => Some(Self::FifoCtl),
             0x0C => Some(Self::KeyInject),
+            0x0D => Some(Self::KeyForce),
             0x0E => Some(Self::Latency),
             0x0F => Some(Self::Diag),
             0x10 => Some(Self::BlLcd),
@@ -197,6 +215,9 @@ pub mod caps {
     /// [`Reg::KeyInject`] is honoured: a host can push a synthetic key event
     /// into the FIFO and exercise its keyboard path without a keypress.
     pub const KEY_INJECT: u32 = 1 << 18;
+    /// [`Reg::KeyForce`] is honoured: a host can hold keys down at the
+    /// matrix and drive the modifier layer without touching the keyboard.
+    pub const KEY_FORCE: u32 = 1 << 19;
 }
 
 /// Interrupt flags, [`Reg::IrqFlags`], u16.
@@ -923,7 +944,8 @@ pub fn read(reg_byte: u8, snap: &Snapshot) -> Option<Reply> {
          * is currently off, which is not a question worth answering: a host
          * that armed it knows, and one that did not has no use for the answer.
          */
-        Reg::ProtoCtl | Reg::PmuXfer | Reg::Unlock | Reg::KeyInject => return None,
+        Reg::ProtoCtl | Reg::PmuXfer | Reg::Unlock | Reg::KeyInject
+        | Reg::KeyForce => return None,
     };
 
     Some(r)
@@ -949,6 +971,8 @@ pub enum Write {
     FifoCtl(u8),
     /// Push a synthetic key event into the FIFO.
     KeyInject(KeyEvent),
+    /// Replace the held-key list.  All [`FORCE_NONE`] releases everything.
+    KeyForce([u8; FORCE_LEN]),
     /// Reset the latency statistics. Any value does it; there is nothing
     /// else the register could be asked to do.
     ResetLatency,
@@ -1034,6 +1058,23 @@ pub fn write(reg_byte: u8, data: &[u8]) -> Option<Write> {
          * empty" sentinel, so an Idle event in the ring would read as the end
          * of the queue and swallow everything behind it.
          */
+        /* A short write is padded with FORCE_NONE rather than refused, so
+         * that holding one key takes one byte and a two-byte write covers a
+         * modifier plus a key -- which is what the combinations worth
+         * testing actually are.
+         */
+        Reg::KeyForce => {
+            let mut keys = [FORCE_NONE; FORCE_LEN];
+            let n = core::cmp::min(data.len(), FORCE_LEN);
+            let mut i = 0;
+            while i < n {
+                keys[i] = data[i];
+                i += 1;
+            }
+
+            Some(Write::KeyForce(keys))
+        }
+
         Reg::KeyInject => match data {
             [s, c, ..] => match KeyState::from_u8(*s) {
                 Some(KeyState::Idle) | None => None,

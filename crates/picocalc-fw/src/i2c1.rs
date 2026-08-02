@@ -699,6 +699,8 @@ fn apply_v2_write(c: &mut Ctx) {
          * push() rather than push_force(): a synthetic event has no business
          * evicting a real keystroke.
          */
+        v2::Write::KeyForce(map) => shared::set_force(&map),
+
         v2::Write::KeyInject(ev) => {
             if RING.len() == 0 {
                 shared::latency::arm();
