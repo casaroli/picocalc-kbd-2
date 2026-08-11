@@ -16,7 +16,7 @@ use embassy_futures::select::{select, Either};
 use embassy_stm32::exti::ExtiInput;
 use embassy_stm32::i2c::{I2c, Master};
 use embassy_stm32::mode::{Async, Blocking};
-use embassy_time::{Duration, Timer};
+use embassy_time::{Duration, Instant, Timer};
 
 use picocalc_proto::pmu::{self, Summary, Xfer, XferResult};
 use picocalc_proto::v2;
@@ -41,6 +41,20 @@ const TICK_MS: u64 = 50;
 /// and force a refresh immediately, so this interval never decides how fresh
 /// anything a user notices is.
 const REFRESH_MS: u64 = 1000;
+
+/// How long after start-up the power button is ignored as a way to switch off.
+///
+/// Turning the board on is itself a press, and the chip starts counting the
+/// long-press interrupt from the moment the button goes down -- not from the
+/// moment the rails come up. The interrupt comes at a second and a half, so
+/// anyone holding the button for the two or three seconds that switching a
+/// handheld on feels like would otherwise be handed a long press a moment
+/// after boot and be turned straight back off, which looks exactly like a
+/// board that will not start.
+///
+/// Long enough to outlast that press; short enough that a deliberate one right
+/// after boot is only slightly early.
+const POWER_OFF_ARM_MS: u64 = 3000;
 
 /// Consecutive failed refreshes before the PMU is declared offline.
 ///
@@ -68,6 +82,7 @@ pub async fn pmu_task(
     let mut fails: u8 = 0;
     let mut online = false;
     let mut since_refresh = REFRESH_MS;
+    let started = Instant::now();
 
     loop {
         /* Bring the chip up, and keep trying if it is not there. A board with
@@ -137,7 +152,9 @@ pub async fn pmu_task(
         let mut refresh_now = false;
 
         if woke_on_irq || irq_pin.is_low() {
-            match service_irq(&mut axp) {
+            let armed = started.elapsed().as_millis() >= POWER_OFF_ARM_MS;
+
+            match service_irq(&mut axp, armed) {
                 Some(events) => refresh_now = events,
                 None => fails = fails.saturating_add(1),
             }
@@ -211,7 +228,7 @@ pub async fn pmu_task(
 /// `None` if the bus transaction failed, otherwise whether anything was
 /// actually pending -- which is what decides whether the summary is worth
 /// rebuilding.
-fn service_irq(axp: &mut Axp2101) -> Option<bool> {
+fn service_irq(axp: &mut Axp2101, allow_power_off: bool) -> Option<bool> {
     let bits = axp.take_irq().ok()?;
 
     if bits == 0 {
@@ -230,15 +247,36 @@ fn service_irq(axp: &mut Axp2101) -> Option<bool> {
         flags |= v2::irq::LOW_BATTERY;
     }
 
-    /* Both edges of the power button are reported as one event. This firmware
-     * deliberately does not act on the long press -- the stock firmware calls
-     * shutdown() there, and powering the handheld off belongs to the power
-     * milestone and its own register, not to a side effect of reading an
-     * interrupt.
-     */
+    /* Both edges of the power button are reported as one event. */
 
     if bits & (axp2101::irq::PKEY_SHORT | axp2101::irq::PKEY_LONG) != 0 {
         flags |= v2::irq::POWER_BUTTON;
+    }
+
+    /* Hold the button and the board turns off.
+     *
+     * The interrupt arrives after the time in the power-key register, which
+     * is left at its reset value of a second and a half. That is shorter than
+     * anything the chip's own power-off timer can be set to -- its shortest
+     * is four seconds -- which is the whole reason this is done in firmware
+     * rather than left to the hardware.
+     *
+     * The flags are published before the power goes, so a host watching for
+     * POWER_BUTTON gets told; it does not get long, and nothing here waits
+     * for it. Anything that must survive losing power at an arbitrary moment
+     * has to be durable already.
+     *
+     * If this firmware is wedged and never gets here, the chip still cuts the
+     * power on its own after six seconds. That backstop is why acting on the
+     * interrupt is safe, and it is why the chip's timer is left alone.
+     */
+
+    if allow_power_off && bits & axp2101::irq::PKEY_LONG != 0 {
+        shared::set_flags(flags);
+        irq_line::update();
+
+        let _ = axp.power_off();
+        return Some(true);
     }
 
     shared::set_flags(flags);

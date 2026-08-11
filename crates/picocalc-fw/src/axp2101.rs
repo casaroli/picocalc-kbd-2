@@ -55,6 +55,7 @@ const SHUTDOWN_PCT: u8 = 0;
 /// [`reg::VOFF_SET`] code for a 2.8V system floor: 2600mV plus 100mV per count.
 const VSYS_FLOOR_CODE: u8 = ((2800u16 - 2600) / 100) as u8;
 
+
 /// Register offsets. Names follow the datasheet.
 #[allow(dead_code)]
 pub mod reg {
@@ -74,6 +75,8 @@ pub mod reg {
     pub const LOW_BAT_WARN_SET: u8 = 0x1A;
     /// System power-down voltage.
     pub const VOFF_SET: u8 = 0x24;
+    /// Power-key timing: bits 1:0 press-on, 3:2 press-off, 5:4 long-press IRQ.
+    pub const IRQ_OFF_ON_LEVEL_CTRL: u8 = 0x27;
     /// Which ADC channels are converted.
     pub const ADC_CHANNEL_CTRL: u8 = 0x30;
     /// First ADC result register: VBAT high byte.
@@ -251,6 +254,21 @@ impl Axp2101 {
 
         self.set_chg_led(pmu::chg_led::BY_CHARGER)?;
 
+        /* IRQ_OFF_ON_LEVEL_CTRL is deliberately left as it comes up.
+         *
+         * Its reset value is 0x16: the long-press interrupt at 1.5 seconds
+         * (bits 5:4), the chip's own power-off at 6 seconds (bits 3:2), and
+         * power-on at 1 second (bits 1:0). Holding the button for a second and
+         * a half is what turns the board off, and pmu::service_irq() is where
+         * that happens.
+         *
+         * The chip's 6 seconds is the part worth not touching. It cuts the
+         * power with no software involved, so it still works when this
+         * firmware does not -- which is exactly what a power button is for.
+         * Shortening the interrupt is a preference; that backstop is what
+         * makes acting on the interrupt safe in the first place.
+         */
+
         /* Interrupts: mask everything, clear whatever is stale, then enable
          * only what irq::ENABLED names. Clearing before enabling matters -- the
          * chip has been running since the cell went in, and every event since
@@ -386,6 +404,21 @@ impl Axp2101 {
     /// Clear every latched interrupt.
     pub fn clear_irq(&mut self) -> Result<(), Error> {
         self.write_from(reg::INTSTS1, &[0xFF, 0xFF, 0xFF])
+    }
+
+    /// Turn the whole board off.
+    ///
+    /// Bit 0 of `COMMON_CONFIG` is the PMU's soft-off: every rail goes,
+    /// including `MCU_3V3`, so this does not return if it works. Bit 1 of the
+    /// same register is a chip reset and is emphatically not what is wanted
+    /// here -- the two are one bit apart and only one of them is a power
+    /// button.
+    ///
+    /// Nothing is synced first. A host that cares about its filesystem should
+    /// be watching for `v2::irq::POWER_BUTTON`, which is raised before this
+    /// is called.
+    pub fn power_off(&mut self) -> Result<(), Error> {
+        self.update(reg::COMMON_CONFIG, 0x01, 0x01)
     }
 
     /// Set the charge indicator LED, `mode` from [`pmu::chg_led`].
